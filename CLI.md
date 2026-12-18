@@ -1,0 +1,146 @@
+# MuseSwitcher 1.2.6 · 本地 Agent 接口
+
+### 资产库
+
+文件是逻辑集合，不是系统路径。首次升级把原有上传素材列入「未命名文件」；`library files` 返回当前上传目标 activeId。使用以下命令时替换示例 ID，勿直接使用尖括号占位符。
+
+```powershell
+$m = '.\muse.exe'
+& $m library files
+$f = (& $m library create --name '项目一' | ConvertFrom-Json).data.id
+& $m library select --collection $f
+& $m library list --collection $f --type image --sort name --order asc
+& $m library link --collection $f --asset-id 素材ID
+& $m library order --collection $f --asset-id 素材ID甲 --asset-id 素材ID乙
+& $m library save j0001 --index 1 --collection $f
+& $m library copy --asset-id 素材ID
+```
+
+分类 image/audio/video，不指定时显示全部；排序 custom/name/duration/size，方向 asc/desc；无时长的素材排在有时长的后面。
+`library rename --collection ID --name 新名称` 仅改显示名，`library unlink --collection ID --asset-id 素材ID --yes` 只移除链接。
+上传文件自动进入最近选择的集合，`submit --asset-id 素材ID` 直接复用。成片仅在明确执行 save 后保存独立副本。
+copy 会替换 Windows 剪贴板，仅在明确要求时执行。
+
+查询任务素材：`jobs show ID` 的 `data.assets` 按提交时的顺序列出引用编号、文件名、类型和文件指纹。与工坊每组提示词右侧的素材一致，无需打开客户端预览。
+
+「Agent 连接 → CLI 激活提示词」显示当前程序目录的 PowerShell 命令。复制始终取纯文本；选择 TXT、MD、JSON、YAML、HTML、XML 可另存提示词。路径随安装目录变化，跨设备时应在目标机器重新导出。激活只查询版本、命令说明和状态，不会提交任务。
+
+`accounts list` 中，`lowPriority: true` 表示因时长异常降级；`durationWarning` 提供 jobId、expectedDuration 和 actualDuration。优先使用时长正常的合格空闲账号，其他账号不可用时，异常账号仍能工作。不改变原任务取回账号。以任务序号最新的已成功且时长可测的结果更新标记，失败、待取回、迟到的旧任务不会覆盖新结果。
+
+`open library` 打开右侧资产管理页。任务的 `groupSeq` 是按提交次数分配的组号，对应界面与保存模板的「组号」；`groupId` 仍是原任务组的查找键，单条任务 `id` 不变。
+
+使用当前 Windows 用户的桌面会话，在软件目录运行 `muse.exe`。客户端是控制台程序，免装 Node.js、Python 和 npm；生成工作仍由同一台电脑上的 Muse 切号台执行。首条业务命令会在需要时启动并最小化桌面端，`--no-start` 禁止启动。`open studio` 展开窗口，关闭应用会中断正在执行的任务。桌面界面和命令行共享账号、素材、额度、任务队列和保存设置。运行旧版时先退出旧版。
+
+## 连接与任务组
+
+客户端右上角「Agent 连接」显示当前在线的调用方及其连接数、命令和任务号。短命令退出即断开，不代表后台任务结束。「最近调用」仅在内存中保留 15 分钟、最多 12 个已断开的会话。列表查询不把自己算作连接。离线的 `version`、`help`、`schema` 不访问服务。只显示调用方声明的标签，不作为身份验证。
+
+```powershell
+# 同一个 Agent 的进程可以共享这两个环境变量
+$env:MUSE_AGENT_NAME = "剪辑助手"
+$env:MUSE_AGENT_ID = "editor-01"
+.\muse.exe agents list
+# 可选：保持连接 1 小时，在独立终端运行，提前结束按 Ctrl+C
+.\muse.exe agents connect --timeout 3600
+# 也可以逐条命令标记来源
+.\muse.exe jobs show j0032 --agent "剪辑助手" --agent-id editor-01
+```
+
+使用相同的名称和 ID 合并同一会话的连接。设置了 `CODEX_THREAD_ID` 时自动标为 Codex 并按会话区分。未识别的匿名命令显示为「本地 CLI」。同名 Agent 建议显式提供不同 ID。不要在名称中填写账号或密钥。原始会话 ID 不会写入任务，任务只记录显示名称与短标识。传入 `--agent` / `--agent-id` 不改变 `request-id` 的去重行为。
+
+一次提交对应一组。单视频也有 `groupId`、`groupIndex:1`、`groupSize:1`。组内每个视频有独立的状态、异常和文件。并发设置只控制调度，不改变任务组版式。
+
+## Agent 约定：仅调用 CLI
+
+Agent 只使用 `muse.exe` 的 JSON 和返回文件。不要使用 Computer Use、窗口自动化、截屏、调试端口或网页读取来检查任务。人工交互命令 `open`、`jobs locate`、`jobs play`、`jobs monitor` 不是查收步骤。断连或超时按原请求号查询，不重新提交、不以重试替代查收。
+
+已有任务直接执行（不创建新任务，输出目录须存在）：
+
+```powershell
+.\muse.exe jobs result j0032 --directory . --preview --timeout 1800
+```
+
+- `jobs result` 会等待原任务，遇到待取回只在原账号重新查收一次。可加 `--group` 处理同组任务。已保存则直接校验，不打开播放器。未成功时读取 `data.jobs`、`error.code`、`jobs trace ID`，不要改用桌面操作。
+- `data.jobs[].outputs[]` 包含 `resultPath`、`verified`、`sha256`、`width`、`height`、`duration`（实测秒数）。校验比对保存时记录的大小和 SHA-256；内容变更报 `INTEGRITY_ERROR`。历史视频无原始摘要时 `verified:false`，不能宣称已验证。文件校验不能判断画面语义。
+- 可选 `--directory DIR` 导出到指定目录，`--preview` 需与之同用，直接从原片中点解码 JPEG，路径为 `previewPath`。已存在相同内容时复用，不同内容报 `ALREADY_EXISTS`，不覆盖。预览失败仍保留视频，检查返回的 `data.jobs[].outputs`。
+- **时长异常不是生成失败。** 仅在原任务标记、视频轨道、画幅和去重校验通过时接收原片。偏差超过 0.5 秒与要求时长的 3.5% 二者中的较大值，保留 `status:"succeeded"`，同时标记 `stage:"duration_mismatch"`、`qualityStatus:"warning"`。等待/查收成功退出码仍为 0。读取 `data.warnings[]` 和各任务的 `warnings[]`；`DURATION_MISMATCH` 包含 `index`、`expectedDuration`、`actualDuration`、`message`。必须随视频一同告知异常，不自动重试或裁切。用 `jobs list --status warning` 筛选。
+  
+## Agent 最短路径
+
+```powershell
+# 在新版软件目录中运行；也可将 $m 替换为 muse.exe 绝对路径
+$m = (Resolve-Path '.\muse.exe').Path
+& $m version
+& $m schema
+& $m status
+& $m submit --prompt '海上日出，固定镜头' --duration 4 --dry-run
+```
+
+`--dry-run` 不排队、不导入新素材、不生成视频。`canQueue` 表示当前账号条件允许提交，排队并不等于立即运行。真实提交示例（会消耗生成额度）：
+
+```powershell
+$r = & $m submit --prompt '海上日出，固定镜头' --duration 4 --ratio 16:9 --request-id project-01-shot-001 | ConvertFrom-Json
+if (!$r.ok) { throw $r.error.message }
+$result = & $m jobs result $r.data.id --group --timeout 1800 --directory . --preview | ConvertFrom-Json
+if ($result.ok) {
+    $result.data.jobs.outputs | Select-Object resultPath,previewPath,verified,duration
+    $result.data.warnings | ForEach-Object { Write-Warning $_.message }
+} else { $result | ConvertTo-Json -Depth 10 }
+```
+
+优先用 JSON 传入多行提示词和带空格路径，避免命令行转义。将以下示例保存为 UTF-8 `task.json`，通过 `muse run --input task.json` 调用；或将同一 JSON 写入 `muse run --stdin` 的标准输入后关闭 stdin。`muse submit --input file.json` 模式下 JSON 不含 `command`。示例为预览，替换素材路径，实际提交前移除 `dry-run`。
+
+```json
+{
+  "command": "submit",
+  "prompt": "@图片1 为首帧，雪国清晨。人物用日语说：“感谢大家光临。”",
+  "asset": ["D:\\素材\\首帧.png"],
+  "ratio": "16:9", "duration": 4, "count": 1,
+  "subtitles": false, "bgm": false, "language": "自动",
+  "request-id": "snow-01-take-1", "dry-run": true
+}
+```
+
+```python
+# Agent 调用示例：不拼接 shell 命令。只预览，不生成。
+import json, subprocess
+def muse(exe, request):
+    p = subprocess.run([exe, "run", "--stdin"], shell=False,
+                       input=json.dumps(request, ensure_ascii=False).encode("utf-8"),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = json.loads(p.stdout.decode("utf-8"))
+    if p.returncode != result["exit"]:
+        raise RuntimeError("CLI exit mismatch")
+    return result
+# muse(exe, {"command":"submit","prompt":"海上日出","dry-run":True})
+```
+
+## 返回约定
+
+- `help` 为人读帮助，`schema` 或 `help --json` 返回机器可读命令表；目录中另有 `muse.schema.json`。业务命令 stdout 为一行 UTF-8 JSON。Windows PowerShell 5.1 管道传中文前请设 `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)`。JSON 输入上限 512 KiB，字段用连字符，文件路径相对于调用者工作目录解析。
+- 成功 `{"ok":true,"exit":0,"data":...}`；失败 `{"ok":false,"exit":...,"error":{"code":"...","message":"..."},"data":...}`。退出码：0 命令成功；2 输入错误或缺确认；3 连接不可用；4 状态不允许；5 等待超时；6 任务未完整成功。超时/未成功时读取 `data.jobs`。任务有失败也可能成功查询，不能把查询的退出码当成生成成功。
+- `submit` 默认立即返回 `data.id`、`data.ids`、`data.jobs`；加 `--wait --timeout 1800` 等整组完成。`jobs wait` 默认单条，`--group` 等整组；默认等待 1200 秒，可选 1–86400 秒。停止等待不等于取消。状态 `queued/running/succeeded/failed/canceled/pending_download`。成片看 `jobs[].outputs[].path`（内部文件）和 `exportPath`（自定义目录副本）。未保存时不以文字“已完成”判断成片。
+- 每次有意新生成用新的 `request-id`（1–96 个英文字母、数字、点、下划线、冒号、短横线）。请求断连先 `jobs list --request-id KEY`，同参数重发返回 `reused:true`，不会二次扣额；改参数沿用旧编号会报冲突。键按提交参数与路径匹配，不追踪路径内文件或草稿后续变化。在原任务记录保留期间有效；清空历史后不要重用。不要因超时自动调用 retry。
+- 只对原任务执行 `jobs retrieve`，不重新发消息。`jobs retry --yes` 是重新生成。`jobs cancel` 只停止本地任务，不保证撤回云端已接收的请求。
+
+## 常用操作
+
+命令均以 `muse` 开头。`jobs show 28` 和 `jobs show j0028` 等价。`--yes` 必须由调用者明确提供。
+
+| 功能 | 命令示例 |
+|---|---|
+| 检查环境 | `status`、`accounts list`、`settings get`、`open studio`、`open library`、`open accounts`、`open monitor`、`open guide` |
+| 账号 | `accounts import --file accounts.txt --yes`（沿用桌面格式）、`accounts switch ID`、`accounts login ID`、`accounts relogin ID --yes`、`accounts logout ID --yes`、`accounts delete ID --yes` |
+| 素材 | `assets add --asset A.png --asset B.mp4`、`assets list --type image --limit 20 --offset 0`；生成时可用 `--asset-id ID` 复用 |
+| 草稿 | `draft get`、`draft set --prompt "海上日出" --duration 4 --yes`、`submit --draft --dry-run`、`draft clear --yes` |
+| 调度 | `settings set --concurrency 2`、`settings set --auto-login off` |
+| 任务 | `jobs result j0001 --directory . --preview`、`jobs list --status running`、`jobs show j0001 --group`、`jobs trace j0001`、`jobs monitor j0001`、`jobs locate j0001` |
+| 状态控制 | `jobs cancel j0001`、`jobs retrieve j0001 --wait`、`jobs retry j0001 --yes`、`jobs recall j0001 --yes` |
+| 文件 | `jobs play j0001`、`jobs export j0001 --directory D:\输出 --index 1`、`jobs delete j0001 --yes`（清理历史和内部视频，不删除已导出的副本） |
+| 保存设置 | `save get`、`save preview --folder "项目_{组号}" --name "镜头_{序号}"`、`save set --directory D:\输出 --mode group --folder "项目_{组号}" --name "镜头_{序号}"`、`save set --mode flat`、`save set --reset` |
+
+- 默认 16:9、30 秒、单条；字幕及 BGM 关，人物语言自动。`--duration` 4–30 秒，`--ratio` 可取 21:9、16:9、4:3、1:1、3:4、9:16。`--subtitles on/off`、`--bgm on/off`，`--language 自动`、`--language 日语` 或 `--language off`。`--prompt-file` 保留 UTF-8 文本换行；上限 16000 字符。
+- 每条任务始终生成一个视频。`--count 1..4` 是同组独立任务数，不修改调度并发上限。并发不超过账号可用数，同一账号一次只运行一个视频。账号页手动占用需要的账号时，待原账号空闲后再处理，不要用桌面自动化改变用户当前页面。`status.available` 为可接 30 秒的账号数，`availableShort` 包含只支持短视频的账号数。
+- 每类素材分别编号 `@图片1`、`@视频1`、`@音频1`，已有素材 ID 先于新文件。同类按传入顺序；上限 20 张图片、5 个视频、5 个音频。普通提交不覆盖草稿。草稿替换、回填会覆盖编辑器内容。预览的任务编号仅占位。
+- 目录请使用工坊数据目录以外已存在的本地可写目录。`group` 每次提交单独建文件夹，`flat` 平铺。命名标签：{日期}、{时间}、{组号}、{编号}、{序号}、{画幅}、{时长}。自定义保存设置只影响新的任务。
+- 仅允许受信任的同一 Windows 用户本地进程调用。使用本机命名管道，未提供 HTTP 端口。账号操作不输出密码、登录令牌或验证码；账号列表及业务数据仍可能包含邮箱和提示词，勿公开记录。请勿分享用户数据目录。设置进程环境变量 `MUSE_CLI_DISABLED=1` 后重新启动桌面端可禁用接口。CLI 关闭后桌面端继续工作。
