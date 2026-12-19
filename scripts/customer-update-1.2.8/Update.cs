@@ -12,10 +12,10 @@ using System.Security.Cryptography;
 using System.Windows.Forms;
 
 [assembly:AssemblyTitle("Muse 切号台 · 版本更新")]
-[assembly:AssemblyDescription("Windows x64 · Muse 切号台 1.1.4 / 1.1.14 → 1.2.6")]
+[assembly:AssemblyDescription("Windows x64 · Muse 切号台 1.1.4 / 1.1.14 → 1.2.8")]
 [assembly:AssemblyProduct("Muse 切号台")]
-[assembly:AssemblyVersion("1.2.6.0")]
-[assembly:AssemblyFileVersion("1.2.6.0")]
+[assembly:AssemblyVersion("1.2.8.0")]
+[assembly:AssemblyFileVersion("1.2.8.0")]
 
 namespace MuseUpdate {
 internal sealed class Install {
@@ -288,7 +288,7 @@ internal sealed class Install {
         string name=Display;
         string link=Path.Combine(desktop,name+".lnk");
         for(int i=1;File.Exists(link)&&!IsOurs(LinkTarget(link));i++){
-            name=Display+" 1.2.6"+(i==1?"":" ("+i+")"); link=Path.Combine(desktop,name+".lnk");
+            name=Display+" 1.2.8"+(i==1?"":" ("+i+")"); link=Path.Combine(desktop,name+".lnk");
         }
         string tmp=Path.Combine(desktop,"Muse-"+Guid.NewGuid().ToString("N")+".lnk");
         object shell=null,obj=null;
@@ -296,7 +296,7 @@ internal sealed class Install {
             shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
             obj=((dynamic)shell).CreateShortcut(tmp);
             dynamic l=obj;l.TargetPath=Target;l.WorkingDirectory=Location;l.WindowStyle=1;
-            l.IconLocation=IconPath()+",0";l.Description="Muse 切号台 · 视频工坊 1.2.6";l.Save();
+            l.IconLocation=IconPath()+",0";l.Description="Muse 切号台 · 视频工坊 1.2.8";l.Save();
             if(!string.Equals(LinkTarget(tmp),Target,StringComparison.OrdinalIgnoreCase))throw new IOException("快捷方式校验失败。");
             if(File.Exists(link)){
                 if(!IsOurs(LinkTarget(link)))throw new IOException("桌面快捷方式已变化，请重试。");
@@ -322,7 +322,7 @@ internal sealed class Install {
             for(int n=0;n<80;n++){
                 if(p.WaitForExit(200))return false;
                 p.Refresh();
-                if(p.MainWindowHandle!=IntPtr.Zero&&p.MainWindowTitle.Contains("1.2.6"))return true;
+                if(p.MainWindowHandle!=IntPtr.Zero&&p.MainWindowTitle.Contains("1.2.8"))return true;
             }
         }
         return false;

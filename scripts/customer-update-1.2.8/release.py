@@ -3,19 +3,19 @@ from pathlib import Path
 base=Path(__file__).resolve().parent
 out=Path(sys.argv[1]).resolve()
 assert not out.exists()
-stage=out.with_name('.delivery-126-'+uuid.uuid4().hex)
+stage=out.with_name('.delivery-128-'+uuid.uuid4().hex)
 stage.mkdir()
 def sha(p):
     with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 for mode in ('negative','zip4','zip14','full','folder4','folder14','unsupported'):
     text=(base/('check-'+mode+'.log')).read_text(encoding='utf-8-sig')
     assert 'PASS' in text and ('COMPLETE '+('folder' if mode.startswith('folder') else mode) in text if mode!='negative' else 'no left-over stage' in text)
-note=stage/'MuseSwitcher-1.2.6-Notes.txt'
+note=stage/'MuseSwitcher-1.2.8-Notes.txt'
 note.write_bytes((base/'notice.txt').read_text('utf8').replace('\n','\r\n').encode('utf-8-sig'))
-poster=stage/'MuseSwitcher-1.2.6-Announcement.png'
+poster=stage/'MuseSwitcher-1.2.8-Announcement.png'
 shutil.copyfile(base/'Bulletin.png',poster)
 for mode in ('Delta','Full'):
-    stem='MuseSwitcher-Update-1.2.6-'+mode
+    stem='MuseSwitcher-Update-1.2.8-'+mode
     exe=stage/(stem+'.exe')
     shutil.copyfile(base/exe.name,exe)
     assert sha(exe)==sha(base/exe.name)

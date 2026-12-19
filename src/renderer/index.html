@@ -238,11 +238,20 @@
                   <span class="jobs-summary" id="jobsSummary"></span>
                 </div>
                 <div class="jobs-tools">
-                  <label class="jobs-select-all" id="selectAllJobsLabel" title="选择所有历史任务">
+                  <label class="jobs-select-all" id="selectAllJobsLabel" title="全选当前文件中符合筛选条件的可操作任务">
                     <input type="checkbox" id="selectAllJobs" disabled>
                     <span>全选</span>
                   </label>
                   <button class="mini-btn danger" id="cleanSelectionBtn" type="button" disabled>清理</button>
+                </div>
+              </div>
+              <div class="history-bar">
+                <div id="historyTabs" class="history-tabs" role="group" aria-label="生成记录文件"></div>
+                <div class="history-actions">
+                  <button type="button" id="historyNew">＋ 新建文件</button>
+                  <button type="button" id="historyRename">重命名</button>
+                  <button type="button" id="historyRemove" hidden>删除空文件</button>
+                  <button type="button" id="historyMove" hidden>移至…</button>
                 </div>
               </div>
               <div class="job-list" id="jobList"></div>
@@ -483,6 +492,31 @@
     <div id="moreList"></div>
   </section>
 
+  <dialog id="quotaDialog" class="modal save-dialog" aria-labelledby="quotaTitle">
+    <div class="modal-head">
+      <h3 id="quotaTitle">视频额度</h3>
+      <button type="button" class="save-close" id="quotaClose" aria-label="关闭">×</button>
+    </div>
+    <strong id="quotaAccount"></strong>
+    <p id="quotaAutomatic"></p>
+    <p id="quotaHelp"></p>
+    <div class="modal-actions">
+      <button type="button" class="mini-btn" id="quotaCancel">取消</button>
+      <button type="button" class="mini-btn" id="quotaConfirm">标记额度不足</button>
+    </div>
+  </dialog>
+  <dialog id="historyDialog" class="modal save-dialog" aria-labelledby="historyTitle">
+    <form id="historyForm">
+      <div class="modal-head"><h3 id="historyTitle">新建记录文件</h3>
+        <button type="button" class="save-close" id="historyClose" aria-label="关闭">×</button></div>
+      <p id="historyHint"></p>
+      <input type="text" id="historyName" aria-label="记录文件名" placeholder="未命名文件" maxlength="36" autocomplete="off">
+      <div id="historyChoices"></div>
+      <p role="alert" id="historyError"></p>
+      <div class="modal-actions"><button type="button" class="mini-btn" id="historyCancel">取消</button>
+        <button class="mini-btn" id="historyConfirm" type="submit">确定</button></div>
+    </form>
+  </dialog>
   <dialog id="saveDialog" aria-labelledby="saveTitle" class="modal save-dialog">
     <form id="saveForm">
       <div class="modal-head">

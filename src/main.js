@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, session, safeStorage, Menu, protocol, net, webContents, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session, safeStorage, Menu, protocol, webContents, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -314,13 +314,7 @@ function mimeForMediaFile(file) {
   return audio[ext] || 'application/octet-stream';
 }
 
-async function serveMediaFile(file) {
-  const response = await net.fetch(pathToFileURL(file).toString());
-  const headers = new Headers(response.headers);
-  headers.set('Content-Type', mimeForMediaFile(file));
-  headers.set('Access-Control-Allow-Origin', '*');
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
+const { mediaResponse } = require('./lib/local-media');
 
 function registerMediaProtocol() {
   protocol.handle('muse-media', async (request) => {
@@ -334,7 +328,7 @@ function registerMediaProtocol() {
         file = resolveGenerationFile(parts[0], parts[1]);
       }
       if (!file || !fs.existsSync(file)) return new Response('Not found', { status: 404 });
-      return await serveMediaFile(file);
+      return await mediaResponse(file, request, mimeForMediaFile(file));
     } catch {
       return new Response('Not found', { status: 404 });
     }
@@ -490,6 +484,12 @@ function registerIpc() {
 
   ipcMain.handle('accounts:list', async () => ({ ok: true, ...(await listAccountsWithStatus()) }));
 
+  ipcMain.handle('accounts:quota', (event, id, blocked) => {
+    if (event.sender !== mainWindow?.webContents) return {ok:false};
+    const a = store.setManualQuota(id, blocked);
+    return a ? {ok:true,id:a.id,manualQuotaBlocked:a.manualQuotaBlocked,quotaBlockedUntil:a.quotaBlockedUntil}
+      : {ok:false,error:'账号不存在或标记无效'};
+  });
   ipcMain.handle('accounts:import', (_event,text) => importAccounts(text));
 
   ipcMain.handle('accounts:credentials', async (_event, id) => {
@@ -592,7 +592,11 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('jobs:list', async () => ({ ok: true, jobs: jobStore.list() }));
+  ipcMain.handle('jobs:list', async () => ({ ok: true, jobs: jobStore.list(), history: jobStore.data.history }));
+  ipcMain.handle('history:action', (_event, data) => {
+    try { return {ok:true,...jobStore.changeHistory(data)}; }
+    catch (error) { return {ok:false,error:error.message}; }
+  });
 
   ipcMain.handle('jobs:create', async (_event, payload = {}) => {
     const assetIds = Array.isArray(payload.assets)
@@ -620,7 +624,7 @@ function registerIpc() {
     }
     const pool = store.list();
     const duration = Number(payload.params.duration) || 30;
-    const candidates = pool.accounts.filter(a => a.hasPassword !== false && !(a.quotaBlockedUntil > Date.now()) &&
+    const candidates = pool.accounts.filter(a => a.hasPassword !== false && !a.manualQuotaBlocked && !(a.quotaBlockedUntil > Date.now()) &&
       (!a.modelLimited || duration <= 10));
     const eligible = pool.settings.autoLogin === false
       ? (await Promise.all(candidates.map(a => hasMuseSession(a.id)))).filter(Boolean).length
@@ -704,7 +708,8 @@ function registerIpc() {
 
     // Retrieval failures usually mean "file unavailable", not "generation failed".
     // Only an explicit terminal result with no saved output may override that.
-    const confirmedFailure = payload.status === 'failed' && payload.confirmedFailure === true &&
+    const confirmedFailure = payload.status === 'failed' &&
+      (payload.confirmedFailure === true || (payload.stage==='quota' && payload.quotaError===true)) &&
       ['generation','quota'].includes(payload.stage) && !existing.outputs?.length && !outputs.length;
     const pending = payload.status === 'pending_download' ||
       (existing.retrieving && !confirmedFailure && outputs.length < existing.params.count) ||
@@ -729,7 +734,7 @@ function registerIpc() {
       finishedAt: existing.retrieving && existing.finishedAt ? existing.finishedAt : Date.now(),
       outputs,
       error,
-      quotaError: !!payload.quotaError,
+      quotaError: isQuota,
       modelLimited: !!payload.modelLimited || !!(existing.retrieving && existing.modelLimited),
       traceText: isQuota || (confirmedFailure && error.startsWith('生成失败：')) ? error : pending ? message : status === 'succeeded'
         ? `${existing.retrieving ? '重新取回完成' : '任务完成'}，已保存 ${outputs.length} 个视频`
@@ -738,7 +743,7 @@ function registerIpc() {
     });
 
     let quotaBlockedUntil = 0;
-    if (accountId && payload.quotaError) {
+    if (accountId && isQuota) {
       const blocked = store.markVideoQuotaBlocked(accountId);
       quotaBlockedUntil = blocked ? blocked.quotaBlockedUntil : 0;
     }
@@ -1025,6 +1030,19 @@ app.on('second-instance', (_event,argv) => {
   }
 });
 
+const manualDownloads = require('./lib/manual-download').createDownloads({
+  directory:()=>app.getPath('downloads'),menu:Menu,host:()=>mainWindow,
+  notify:(message,type,fallback)=>{
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('download:notice',{message,type,fallback});
+  }
+});
+ipcMain.on('download:intent',(event,url)=>{
+  if (event.sender.hostWebContents===mainWindow?.webContents && event.senderFrame===event.sender.mainFrame &&
+      /^https:\/\/muse\.ai\//i.test(event.sender.getURL())) manualDownloads.arm(event.sender,url);
+});
+ipcMain.on('download:confirm',(event,id)=>{
+  if (event.sender===mainWindow?.webContents) manualDownloads.confirm(id);
+});
 app.on('web-contents-created', (_event, contents) => {
   if (contents.getType() === 'webview') {
     // Keep worker pages active while the in-window monitor is closed. Otherwise
@@ -1032,12 +1050,7 @@ app.on('web-contents-created', (_event, contents) => {
     // Muse's attachment upload while the task is still running.
     contents.setBackgroundThrottling(false);
     attachDebugConsole(contents, 'guest-console');
-    contents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) {
-        contents.loadURL(url).catch(() => {});
-      }
-      return { action: 'deny' };
-    });
+    manualDownloads.attach(contents);
   }
 });
 

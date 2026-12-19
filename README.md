@@ -6,21 +6,23 @@
 
 ## 下载与更新
 
-在仓库的 **Releases** 中打开 **v1.2.6**，按使用场景下载一个 ZIP。系统要求：Windows 10 / 11 x64。
+打开 [**v1.2.8 发布页**](https://github.com/shuiw9028-ui/MuseSwitcher/releases/tag/v1.2.8)，按使用场景下载一个 ZIP。系统要求：Windows 10 / 11 x64。
 
 | 使用场景 | 下载文件 | 如何使用 |
 | --- | --- | --- |
-| 第一次使用，或旧版本不在下列范围内 | `MuseSwitcher-Update-1.2.6-Full.zip` | 解压，运行完整更新程序 |
-| 持有原版 1.1.4 或 1.1.14 | `MuseSwitcher-Update-1.2.6-Delta.zip` | 解压，运行增量更新程序 |
-| 想直接从文件夹运行 | `MuseSwitcher-1.2.6-win32-x64.zip` | 完整解压后打开 `MuseSwitcher.exe` |
+| 第一次使用，或旧版本不在下列范围内 | [`MuseSwitcher-Update-1.2.8-Full.zip`](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.2.8/MuseSwitcher-Update-1.2.8-Full.zip) | 解压，运行完整更新程序 |
+| 持有原版 1.1.4 或 1.1.14 | [`MuseSwitcher-Update-1.2.8-Delta.zip`](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.2.8/MuseSwitcher-Update-1.2.8-Delta.zip) | 解压，运行增量更新程序 |
+| 想直接从文件夹运行 | [`MuseSwitcher-1.2.8-win32-x64.zip`](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.2.8/MuseSwitcher-1.2.8-win32-x64.zip) | 完整解压后打开 `MuseSwitcher.exe` |
 
 等正在生成的任务结束，完全退出旧版后再更新。增量包找不到旧版时，可选择原始便携 ZIP 或原目录里的 `MuseSwitcher.exe`。更新程序会保留旧目录，完成后从桌面快捷方式启动新版。直接运行版也使用当前 Windows 用户的数据目录。
 
 发布文件未做代码签名。用 PowerShell 计算下载文件的 SHA-256，与同一版本的 `SHA256SUMS.txt` 核对：
 
 ```powershell
-Get-FileHash .\MuseSwitcher-Update-1.2.6-Full.zip -Algorithm SHA256
+Get-FileHash .\MuseSwitcher-Update-1.2.8-Full.zip -Algorithm SHA256
 ```
+
+**新版功能**：点击状态卡筛选任务，在组标题栏统一回填。双击历史文件名可改名。账号额度支持手动标记，也可以单独保存 Muse 页面中的视频。详见[更新记录](CHANGELOG.md)。
 
 ## 从素材到成片
 
@@ -58,7 +60,7 @@ npm start
 | `npm run pack:local` | Windows x64 程序目录 |
 | `npm run pack` | 程序目录和可直接解压的 ZIP |
 
-[更新程序构建说明](scripts/customer-update-1.2.6/BUILD.md) 仅用于维护发行版，普通构建不需要旧版压缩包。
+[更新程序构建说明](scripts/customer-update-1.2.8/BUILD.md) 仅用于维护发行版，普通构建不需要旧版压缩包。
 
 ## 数据与许可
 

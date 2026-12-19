@@ -61,7 +61,7 @@ window.videoCovers = (() => {
       const video = document.createElement('video');
       const controller = new AbortController();
       const timer = setTimeout(() => finish(null), 15000);
-      let blobUrl, done = false, sampleKey = key;
+      let done = false, sampleKey = key;
       function finish(frame) {
         if (done) return;
         done = true;
@@ -70,7 +70,6 @@ window.videoCovers = (() => {
         video.onloadedmetadata = video.onseeked = video.onerror = null;
         video.removeAttribute('src');
         video.load();
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
         resolve(frame);
       }
       video.muted = true;
@@ -92,21 +91,14 @@ window.videoCovers = (() => {
           finish({src, seconds:video.currentTime, created:Date.now()});
         } catch { finish(null); }
       };
-      // The local scheme need not support byte ranges. A short-lived blob
-      // permits accurate seeking without playing or modifying the original.
-      fetch(url, {signal:controller.signal,cache:'no-store'})
-        .then(r => { if (!r.ok) throw Error(); return r.blob(); })
-        .then(async blob => {
-          // Older records lack a digest. Use the file's actual contents to
-          // match the frame of the same video subsequently saved to a library.
-          if (!done && key.startsWith('muse-media:') && crypto.subtle) {
-            const bytes = await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
-            sampleKey = Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
-          }
-          if (done) return;
-          blobUrl = URL.createObjectURL(blob);
-          video.src = blobUrl;
-        }).catch(() => finish(null));
+      video.crossOrigin = 'anonymous';
+      // Current records already carry a digest. Only legacy records need to
+      // read bytes for matching their poster to a later asset-library copy.
+      if (!key.startsWith('muse-media:') || !crypto.subtle) { video.src = url; return; }
+      fetch(url,{signal:controller.signal})
+        .then(r=>r.arrayBuffer()).then(bytes=>crypto.subtle.digest('SHA-256',bytes))
+        .then(hash=>{ sampleKey=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join(''); })
+        .catch(()=>{}).finally(()=>{if (!done) video.src=url;});
     });
   }
   function paint(el,frame) {

@@ -8,6 +8,54 @@ const {parse,createRouter}=require('../src/lib/cli-router');
 const {schema}=require('../src/lib/cli-schema');
 const {JobStore,AssetStore}=require('../src/lib/media');
 const cwd=process.cwd();
+test('history file migration, entire-group move, save rollback, sequence and restart',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-history-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const db=new JobStore({dataDir:dir});
+  db.init();
+  const input={params:{duration:4,ratio:'16:9'}};
+  const rows=db.createBatch(input,[{marker:'m-1',promptFinal:'a'},{marker:'m-2',promptFinal:'b'}]);
+  const raw=JSON.parse(fs.readFileSync(db.file));delete raw.history;
+  for(const j of raw.jobs) delete j.historyId;
+  fs.writeFileSync(db.file,JSON.stringify(raw));
+  db.init();
+  assert.deepEqual(db.list().map(j=>j.historyId),['default','default']);
+  const id=db.changeHistory({action:'create',name:'春'}).history.activeId;
+  const other=db.create(input);
+  assert.equal(other.historyId,id);
+  assert.throws(()=>db.changeHistory({action:'remove',collection:id}));
+  assert.throws(()=>db.changeHistory({action:'rename',collection:id,name:'未命名文件'}));
+  const move={action:'move',collection:id,ids:[rows[1].id]};
+  const save=db.save;
+  db.save=()=>{throw Error('write failed');};
+  assert.throws(()=>db.changeHistory(move)); db.save=save;
+  assert.equal(db.get(rows[1].id).historyId,'default');
+  assert.equal(db.changeHistory(move).moved.length,2);
+  db.init();
+  assert.equal(db.data.history.activeId,id);
+  assert.ok(db.list().every(j=>j.historyId===id));
+  assert.deepEqual(db.list().map(j=>j.groupSeq),[1,1,2]);
+  db.changeHistory({action:'remove',collection:'default'});
+  assert.throws(()=>db.changeHistory({action:'remove',collection:id}));
+});
+test('local video streams implement bounded ranges, suffix, HEAD and EOF',async t=>{
+  const {mediaResponse}=require('../src/lib/local-media');
+  const file=path.join(__dirname,'fixture.mp4'), data=fs.readFileSync(file);
+  const get=(range,method='GET')=>mediaResponse(file,{method,headers:new Headers(range?{range}:{})},'video/mp4');
+  for(const [r,a,b] of [['bytes=0-3',0,4],['bytes=-9',data.length-9,data.length],['bytes=10-',10,data.length],['bytes=5-999999999',5,data.length],[null,0,data.length]]){
+    const res=await get(r);
+    assert.equal(res.status,r?206:200);
+    assert.equal(+res.headers.get('content-length'),b-a);
+    assert.equal(res.headers.get('accept-ranges'),'bytes');
+    if(r)assert.equal(res.headers.get('content-range'),'bytes '+a+'-'+(b-1)+'/'+data.length);
+    assert.ok(Buffer.from(await res.arrayBuffer()).equals(data.subarray(a,b)));
+  }
+  for(const bad of ['bytes=10-2','bytes=-0','bytes=-','bytes='+data.length+'-'])assert.equal((await get(bad)).status,416);
+  const head=await get(null,'HEAD');assert.equal(head.body,null);
+  assert.equal(+head.headers.get('content-length'),data.length);
+  const part=await get('bytes=1-');await part.body.cancel();
+});
+
 test('asset files: migration, upload routing, shared links and persistent filtered order',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-lib-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

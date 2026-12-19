@@ -14,6 +14,8 @@ add('agents connect','保持本地连接，默认 3600 秒，Ctrl+C 断开','tim
 add('status','桌面状态、并发、可用账号数、队列统计');
 add('open','打开桌面页面：studio / accounts / library / monitor / guide','', 'view?',true);
 add('accounts list','账号、会话、额度限制和忙闲状态（不含登录凭据）');
+add('accounts mark-quota','手动标记额度不足，暂停新任务','yes','account',true);
+add('accounts clear-quota','只解除手动额度标记，不清除自动限制','yes','account',true);
 add('accounts import','使用原导入器导入本地账号文本','file yes','',true);
 for(const [action,label] of Object.entries({switch:'切换账号或显示生成中的画面',login:'打开账号登录页',relogin:'重新登录',logout:'退出登录',delete:'删除账号'})){
   add('accounts '+action,label,['logout','delete','relogin'].includes(action)?'yes':'','account',true);
@@ -34,7 +36,13 @@ add('draft get','读取当前工作台草稿');
 add('draft set','替换草稿，不发送',creation+' yes','',true);
 add('draft clear','清空当前草稿','yes','',true);
 add('submit','创建一组任务，默认 1 条；--dry-run 只预览',creation+' count draft dry-run request-id wait timeout','',true);
-add('jobs list','按创建顺序倒序列出任务','limit offset status request-id');
+add('history files','查看生成记录文件，含当前文件和任务组数');
+add('history create','新建并切换生成记录文件','name','',true);
+add('history select','切换生成记录文件','collection','',true);
+add('history rename','重命名生成记录文件','collection name','',true);
+add('history move','移动整组生成记录，不移动视频文件','collection','id',true);
+add('history remove','删除空记录文件','collection yes','',true);
+add('jobs list','按创建顺序倒序列出任务','limit offset status request-id collection');
 add('jobs show','任务详情、提示词和文件路径','group','id');
 add('jobs trace','查询溯源事件','limit','id');
 add('jobs wait','等待终态；超时不取消','timeout group','id');

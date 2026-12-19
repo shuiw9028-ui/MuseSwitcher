@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('museApp', {
   videoOptions: require('./lib/video-options'),
   appInfo: () => ipcRenderer.invoke('app:info'),
+  savePreview: id=>ipcRenderer.send('download:confirm',id),
+  onDownloadNotice: fn => ipcRenderer.on('download:notice',(_event,details)=>fn(details)),
   cliPrompt: () => ipcRenderer.invoke('agent:prompt'),
   exportCliPrompt: (format) => ipcRenderer.invoke('agent:export-prompt',format),
   agentList: () => ipcRenderer.invoke('agent:list'),
@@ -20,6 +22,7 @@ contextBridge.exposeInMainWorld('museApp', {
     });
     ipcRenderer.send('agent:ready');
   },
+  setManualQuota: (id, blocked) => ipcRenderer.invoke('accounts:quota',id,blocked),
   listAccounts: () => ipcRenderer.invoke('accounts:list'),
   importAccounts: (text) => ipcRenderer.invoke('accounts:import', text),
   deleteAccount: (id) => ipcRenderer.invoke('accounts:delete', id),
@@ -41,6 +44,7 @@ contextBridge.exposeInMainWorld('museApp', {
   loadDraft: () => ipcRenderer.invoke('draft:load'),
   saveDraft: (payload) => ipcRenderer.invoke('draft:save', payload),
   listJobs: () => ipcRenderer.invoke('jobs:list'),
+  historyAction: input => ipcRenderer.invoke('history:action',input),
   createJob: (payload) => ipcRenderer.invoke('jobs:create', payload),
   updateJob: (payload) => ipcRenderer.invoke('jobs:update', payload),
   finishJob: (payload) => ipcRenderer.invoke('jobs:finish', payload),

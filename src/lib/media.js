@@ -310,11 +310,12 @@ function updateVideoQuality(job) {
   }
 }
 
+const jobFiles = require('./job-files');
 class JobStore {
   constructor(options = {}) {
     this.dataDir = options.dataDir;
     this.file = path.join(this.dataDir, 'jobs.json');
-    this.data = { version: 1, nextSeq: 1, nextGroupSeq: 1, jobs: [] };
+    this.data = { version: 1, nextSeq: 1, nextGroupSeq: 1, history: jobFiles.fallback(), jobs: [] };
   }
 
   init() {
@@ -327,6 +328,7 @@ class JobStore {
             version: 1,
             nextSeq: Math.max(1, Math.floor(Number(parsed.nextSeq) || 1)),
             nextGroupSeq: Number.isSafeInteger(parsed.nextGroupSeq) && parsed.nextGroupSeq>0 ? parsed.nextGroupSeq : 1,
+            history: parsed.history,
             jobs: parsed.jobs.filter((job) => job && typeof job.id === 'string'),
           };
         }
@@ -429,6 +431,7 @@ class JobStore {
       if (!groups.has(key)) groups.set(key, this.data.nextGroupSeq++);
       j.groupSeq = groups.get(key);
     }
+    jobFiles.restoreHistory(this.data);
     this.save();
   }
 
@@ -436,9 +439,9 @@ class JobStore {
     fs.mkdirSync(this.dataDir, { recursive: true });
     const temp = `${this.file}.tmp`;
     fs.writeFileSync(temp, JSON.stringify(this.data, null, 2), 'utf8');
-    try { fs.renameSync(temp, this.file); } catch {
-      fs.writeFileSync(this.file, JSON.stringify(this.data, null, 2), 'utf8');
+    try { fs.renameSync(temp, this.file); } catch (error) {
       try { fs.unlinkSync(temp); } catch {}
+      throw error;
     }
   }
 
@@ -497,6 +500,8 @@ class JobStore {
     }
   }
 
+  changeHistory(input) { return jobFiles.changeHistory(this,input); }
+
   _append(payload, group = {}) {
     const params = payload.params || {};
     const count = Math.max(1, Math.min(4, Math.floor(Number(params.count) || 1)));
@@ -513,6 +518,7 @@ class JobStore {
       message: '等待可用账号',
       createdAt: now,
       ...group,
+      historyId: this.data.history.activeId,
       ...(payload.exportSettings ? {exportSettings: safeClone(payload.exportSettings)} : {}),
       ...(payload.requestId ? {requestId:payload.requestId, requestHash:payload.requestHash} : {}),
       ...(payload.agent ? {agent:{name:payload.agent.name,tag:payload.agent.tag}} : {}),

@@ -1,7 +1,7 @@
 {
   "name": "muse-switcher",
   "productName": "Muse 切号台",
-  "version": "1.2.6",
+  "version": "1.2.8",
   "description": "Muse 多账号切号与账号池视频工坊：单窗口内嵌网页、独立会话、自动登录、号池调度、素材引用、任务溯源与历史回填。",
   "main": "src/main.js",
   "author": "Muse Switcher",

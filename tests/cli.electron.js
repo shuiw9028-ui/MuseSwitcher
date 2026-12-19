@@ -19,6 +19,7 @@ fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,active
   settings:{view:'studio',autoLogin:true,concurrency:2,guideMutedOn:new Date().toLocaleDateString('sv-SE')}}));
 const sample=fs.readFileSync(path.join(__dirname,'fixture.mp4'));
 const localClip=process.env.MUSE_TEST_LOCAL_RESULT;
+const localDuration=Number(process.env.MUSE_TEST_DURATION||10);
 if(localClip) {
   const id='j0032',file='video-1.mp4',folder=path.join(dir,'generations',id);
   fs.mkdirSync(folder,{recursive:true});
@@ -27,7 +28,7 @@ if(localClip) {
   const sha256=require('node:crypto').createHash('sha256').update(video).digest('hex');
   const j={id,seq:32,status:'succeeded',stage:'done',params:{duration:4,count:1,ratio:'16:9'},attempts:1,
     createdAt:Date.now(),finishedAt:Date.now(),assets:[],trace:[],outputs:[{index:1,file,sha256,size:video.length,
-      width:1280,height:720,duration:10,url:'muse-media://output/'+id+'/'+file}]};
+      width:1280,height:720,duration:localDuration,url:'muse-media://output/'+id+'/'+file}]};
   fs.writeFileSync(path.join(dir,'jobs.json'),JSON.stringify({version:1,nextSeq:33,jobs:[j]}));
 }
 const references=process.env.MUSE_TEST_REFERENCES==='1';
@@ -87,11 +88,23 @@ const page=`<!doctype html><meta charset="utf-8"><body><p data-message-author-ro
 <div data-hatch-video-wrapper data-video-url="/older.mp4">old</div>
 ${recover?'<p data-message-author-role="user">【最高指令·m-pending32】offline【最高指令结束·m-pending32】</p>'+
 '<p>已完成｜视频已原生生成</p><header><div data-hatch-video-wrapper data-video-url="/avatar.mp4"></div></header>'+
-'<div data-hatch-video-wrapper data-video-url="/good.mp4">current</div>'+
+(process.env.MUSE_TEST_TILE==='file'?
+'<div data-hatch-thread-media aria-label="generated-video.mp4"><div role="button" id="poster"><div><svg><path></path></svg></div><span>generated-video.mp4</span><span>30 MB</span></div></div>':
+process.env.MUSE_TEST_TILE==='1'?
+'<div data-hatch-thread-media><div data-hatch-video-wrapper><button aria-label="删除" onclick="fetch(\'/unsafe.mp4\')"></button><canvas width="168" height="94" id="poster"></canvas></div></div>':
+'<div data-hatch-video-wrapper data-video-url="/good.mp4">current</div>')+
 '<p data-message-author-role="user">【最高指令·m-after】next【最高指令结束·m-after】</p>'+
 '<div data-hatch-video-wrapper data-video-url="/later.mp4">later</div>':''}
 <div data-hatch-composer-chrome><textarea placeholder="Ask Muse"></textarea><button aria-label="Send">Send</button></div>
-<script>document.querySelector('button').onclick=()=>{
+<script>
+const poster=document.getElementById('poster');
+if (poster) poster.onclick=()=>{
+  const root=document.createElement('div');
+  root.setAttribute('data-testid','media-lightbox');
+  document.body.append(root);
+  setTimeout(()=>{root.innerHTML='<a download href="/good.mp4">下载视频</a>';},250);
+};
+document.querySelector('[data-hatch-composer-chrome] button').onclick=()=>{
  const p=document.createElement('p');p.dataset.messageAuthorRole='user';p.textContent=document.querySelector('textarea').value;document.body.append(p);
  fetch('/sent',{method:'POST',body:p.textContent});
  document.body.insertAdjacentHTML('beforeend','<div data-hatch-video-wrapper data-video-url="/good.mp4">video</div>');
@@ -141,6 +154,20 @@ async function test(){
   // Assertions run only on the disposable offline Electron fixture.
   const view=code=>BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(code);
   const byId=id=>view("document.getElementById('"+id+"').textContent");
+  if(process.env.MUSE_TEST_QUOTA==='1') {
+    const id='fixture1';
+    const marked=await run(['accounts','mark-quota',id,'--yes']);
+    assert.equal(marked.manualQuotaBlocked,true);
+    const q=(await run(['accounts'])).accounts.find(a=>a.id===id);
+    assert.equal(q.eligible,false);assert.equal(q.quotaBlocked,true);
+    assert.equal((await run(['status'])).available,1);
+    const cleared=await run(['accounts','clear-quota',id,'--yes']);
+    assert.equal(cleared.manualQuotaBlocked,false);
+    assert.equal((await run(['status'])).available,2);
+    assert.equal(received.length,0);
+    console.log('PASS CLI account manual flag, exclusion and restoration');
+    return;
+  }
   if(references) {
     const task=await run(['jobs','show','j0003']);
     assert.deepEqual(task.assets.map(a=>a.ref),['@图片1','@视频1','@音频1','@图片2','@图片3']);
@@ -443,13 +470,48 @@ async function test(){
     return;
   }
   if(localClip) {
+    const observed=await view(`(async()=>{
+      const v=document.getElementById('videoPlayer');
+      document.querySelector('.job-output-play').click();
+      async function ready(test){for(let i=0;i<150;++i){if(test())return;await new Promise(r=>setTimeout(r,40));}throw Error('seek timeout '+v.currentTime+' '+v.error?.message);}
+      await ready(()=>v.readyState>=2&&v.seekable.length);
+      v.pause();
+      const target=v.duration*0.85;
+      v.currentTime=target;
+      await ready(()=>!v.seeking&&Math.abs(v.currentTime-target)<0.15&&v.readyState>=2);
+      const first=v.currentTime;
+      v.currentTime=1.5;
+      await ready(()=>!v.seeking&&v.readyState>=2);
+      const second=v.currentTime;
+      let resets=0;v.addEventListener('loadstart',()=>resets++);
+      await v.play();
+      for(let i=0;i<5;i++) document.getElementById('selectAllJobs').click();
+      await new Promise(r=>setTimeout(r,1200));v.pause();
+      const result=[v.duration,v.seekable.end(0),first,second,v.currentTime,resets];
+      document.getElementById('videoModalClose').click();
+      return result;
+    })()`);
+    console.log('local seek, backward, playing through list updates:',observed);
+    assert.ok(Math.abs(observed[0]-localDuration)<0.2 && observed[1]>localDuration-0.2);
+    assert.ok(observed[4]>2 && observed[5]===0);
+    console.log('protocol read',await view(`(async()=>{
+      const info=[];
+      let count=0;
+      try {
+        const r=await fetch('muse-media://output/j0032/video-1.mp4');
+        info.push(r.status,r.headers.get('content-length'));
+        const reader=r.body.getReader();
+        while(true){const {value,done}=await reader.read();if(done)break;count+=value.length;}
+      }catch(e){info.push(e.message);}
+      return [...info,count];
+    })()`));
     const data=await run(['result','32','--directory',folder,'--preview','--timeout','15']);
     const out=data.jobs[0].outputs[0];
     assert.equal(out.verified,true);
-    assert.equal(out.previewSeconds,5);
+    assert.equal(out.previewSeconds,localDuration/2);
     assert.equal(received.length,0);
     assert.equal(data.warnings[0].code,'DURATION_MISMATCH');
-    console.log('PASS existing 10 s MP4, seek: '+out.previewSeconds+' s, no send; '+out.previewPath);
+    console.log('PASS existing '+localDuration+' s MP4, seek: '+out.previewSeconds+' s, no send; '+out.previewPath);
     return;
   }
   if(recover) {
@@ -488,6 +550,54 @@ async function test(){
     assert.equal(await view("document.querySelector('#jobsSummary .stat-warning strong').textContent"),'1');
     console.log('ok - account warning and separate completion/exception chips');
     console.log('PASS pending_download -> duration_mismatch, correct turn, no send, no avatar or adjacent result');
+    const play = await view(`(async()=>{
+      const $=id=>document.getElementById(id);
+      const wait=async f=>{for(let i=0;i<140;i++){if(f())return;await new Promise(r=>setTimeout(r,40));}throw Error('playback wait: '+f+' '+v.readyState+' / '+v.error?.message);};
+      const v=$('videoPlayer');
+      document.querySelector('.job-output-play').click();
+      await wait(()=>v.readyState>=2 && v.seekable.length);
+      v.pause();
+      let starts=0;
+      v.addEventListener('loadstart',()=>starts++);
+      const seekable=v.seekable.end(0);
+      const partial=await fetch(v.src,{headers:{Range:'bytes=6-21'}});
+      const size=(await partial.arrayBuffer()).byteLength;
+      const times=[];
+      for(const n of [2.9,0.6,3.1]){
+        v.currentTime=n;
+        await wait(()=>!v.seeking && Math.abs(v.currentTime-n)<0.15 && v.readyState>=2);
+        times.push(v.currentTime);
+      }
+      $('selectAllJobs').click();
+      document.querySelector('.job-output-play').click();
+      await new Promise(r=>setTimeout(r,650));
+      const result=[partial.status,size,seekable,times,starts,v.paused,v.currentTime,
+        document.querySelectorAll('.job-card .output-chip').length,
+        document.querySelectorAll('.job-card .job-id').length];
+      $('videoModalClose').click();
+      return result;
+    })()`);
+    console.log('playback',JSON.stringify(play));
+    assert.deepEqual(play.slice(0,2),[206,16]);
+    assert.ok(play[2]>3.8);
+    assert.deepEqual(play.slice(4),[0,true,3.1,3,0]);
+    assert.equal((await run(['history','files'])).files[0].groups,1);
+    const next=(await run(['history','create','--name','第二场'])).activeId;
+    assert.equal(await view("document.querySelectorAll('.job-card').length"),0);
+    assert.equal(await view("document.querySelector('#selectAllJobs').disabled"),true);
+    assert.equal((await run(['jobs','list','--collection',next])).total,0);
+    await run(['history','move','32','--collection',next]);
+    assert.equal((await run(['jobs','show','32'])).historyId,next);
+    assert.equal(await view("document.querySelectorAll('.job-card').length"),1);
+    await run(['history','rename','--collection',next,'--name','第三场']);
+    assert.equal(await view("document.querySelector('.history-tab[aria-pressed=true] .history-label').textContent"),'第三场');
+    await run(['history','select','--collection','default']);
+    assert.equal((await run(['list','--collection','default'])).total,0);
+    assert.equal((await run(['list'])).total,1);
+    await run(['history','remove','--collection','default','--yes']);
+    assert.equal(await view("document.querySelectorAll('.job-card').length"),1);
+    assert.equal(received.length,0);
+    console.log('PASS seek both directions, stable redraw, history IPC, rename, selection and scoped cleanup');
     return;
   }
   assert.equal((await run(['jobs'])).total,0);
@@ -570,8 +680,10 @@ async function test(){
     return [copied.length,copied[0],copied[1]===final,!!timeline && copied[2]===timeline,
       colors('.job-card .mini-btn'),colors('.batch-heading .job-chip')];
   })()`);
-  assert.deepEqual(traceCheck,[3,original,true,true,5,4]);
-  console.log('ok - copy original, final and timeline, five row actions and four parameter colors');
+  assert.deepEqual(traceCheck,[3,original,true,true,4,4]);
+  assert.equal(await view("document.querySelectorAll('.job-card [data-action=recall]').length"),0);
+  assert.equal(await view("document.querySelectorAll('.batch-heading .batch-recall').length"),1);
+  console.log('ok - copy original, final and timeline, four row actions, group recall and four parameter colors');
   assert.equal(new Set(received.map(r=>r.id)).size,2);
   assert.equal(received.length,2);
   for(const r of received) assert.ok(r.prompt.includes(original));

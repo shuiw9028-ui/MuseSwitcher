@@ -153,7 +153,7 @@ function createRouter(ctx) {
   });
   function publicJob(j,detail=false) {
     const {id,groupId,groupSeq,groupIndex,groupSize,status,stage,params,accountId,attempts,createdAt,startedAt,finishedAt,message,error,quotaError,requestId}=j;
-    return {id,groupSeq,groupId:groupId||id,groupIndex:groupIndex||1,groupSize:groupSize||1,agent:j.agent,status,stage,params,accountId,attempts,createdAt,startedAt,finishedAt,
+    return {id,historyId:j.historyId,groupSeq,groupId:groupId||id,groupIndex:groupIndex||1,groupSize:groupSize||1,agent:j.agent,status,stage,params,accountId,attempts,createdAt,startedAt,finishedAt,
       message,error,quotaError,requestId,warnings:j.warnings||[],
       qualityStatus:j.warnings?.length?'warning':status==='succeeded'?'ok':'pending',outputs:outputs(j),...(detail?{prompt:j.promptOriginal,assets:labeled(j.assets||[])}:{})};
   }
@@ -326,9 +326,21 @@ function createRouter(ctx) {
     }
     if(cmd==='submit'||cmd==='draft set') return create(cmd,o,agent);
     if(cmd==='draft get'||cmd==='draft clear') return call(cmd);
+    if(cmd.startsWith('history ')) {
+      const action=cmd.slice(8);
+      if(action==='files') {
+        const {activeId,files}=jobs.data.history;
+        return {activeId,files:files.map(f=>({...f,groups:new Set(jobs.data.jobs.filter(j=>j.historyId===f.id).map(j=>j.groupId||j.id)).size}))};
+      }
+      if(action!=='create')check(o.collection,'请指定 --collection 记录文件 ID');
+      if(action==='remove')check(o.yes,'删除空文件需要 --yes');
+      if(action==='rename')check(o.name,'请指定 --name');
+      return call('history action',{action,collection:o.collection,name:o.name,ids:o.id?[o.id]:[]});
+    }
     if(cmd==='jobs list') {
+      if(o.collection)check(jobs.data.history.files.some(f=>f.id===o.collection),'找不到记录文件');
       if(o.status) check(['queued','running','succeeded','canceled','failed','pending_download','warning'].includes(o.status),'未知任务状态');
-      return page(jobs.data.jobs.filter(j=>(!o.status||(o.status==='warning'?j.warnings?.length:o.status===j.status))&&(!o['request-id']||o['request-id']===j.requestId))
+      return page(jobs.data.jobs.filter(j=>(!o.collection||o.collection===j.historyId)&&(!o.status||(o.status==='warning'?j.warnings?.length:o.status===j.status))&&(!o['request-id']||o['request-id']===j.requestId))
         .sort((a,b)=>b.seq-a.seq),o,j=>publicJob(j));
     }
     const job=get(o.id);

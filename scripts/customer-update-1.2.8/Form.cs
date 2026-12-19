@@ -39,7 +39,7 @@ internal sealed class Window : Form {
         engine=e;
         AutoScaleMode=AutoScaleMode.None;BackColor=Color.White;
         MaximizeBox=false;MinimizeBox=true;StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedSingle;
-        Text="Muse 切号台   ·   "+(Install.Full?"完整更新":"增量更新")+"    1.2.6";
+        Text="Muse 切号台   ·   "+(Install.Full?"完整更新":"增量更新")+"    1.2.8";
         Icon=Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         using(var s=Install.Asset("logo"))using(var image=Image.FromStream(s))logo=new Bitmap(image);
         using(var g=CreateGraphics()){
@@ -66,7 +66,7 @@ internal sealed class Window : Form {
         using(var image=Art.Bulletin(logo))
         using(var scroll=new Panel())
         using(var pic=new PictureBox()){
-            dlg.Text="Muse 切号台  ·  1.2.6 更新公告";dlg.Icon=Icon;dlg.StartPosition=FormStartPosition.CenterParent;
+            dlg.Text="Muse 切号台  ·  1.2.8 更新公告";dlg.Icon=Icon;dlg.StartPosition=FormStartPosition.CenterParent;
             var a=Screen.FromControl(this).WorkingArea;
             dlg.ClientSize=new Size(Math.Min(Unit(740),a.Width-80),Math.Min(Unit(870),a.Height-90));
             dlg.MaximizeBox=false;dlg.FormBorderStyle=FormBorderStyle.FixedDialog;
@@ -109,7 +109,7 @@ internal sealed class Window : Form {
                 }else{
                     details=opened?"主窗口已打开":"已生成新版快捷方式";
                     Invalidate();
-                    if(!opened)MessageBox.Show(this,"已更新至 1.2.6，尚未检测到新版主窗口。请检查应用是否在运行，再从桌面启动「"+Path.GetFileNameWithoutExtension(engine.Shortcut)+"」。\n"+(failure??""),"请检查启动状态",MessageBoxButtons.OK,MessageBoxIcon.Information);
+                    if(!opened)MessageBox.Show(this,"已更新至 1.2.8，尚未检测到新版主窗口。请检查应用是否在运行，再从桌面启动「"+Path.GetFileNameWithoutExtension(engine.Shortcut)+"」。\n"+(failure??""),"请检查启动状态",MessageBoxButtons.OK,MessageBoxIcon.Information);
                 }
             });
         });
@@ -123,11 +123,11 @@ internal sealed class Window : Form {
         Art.Text(g,"Muse 切号台",91,35,19,Art.Ink,true);
         Art.Box(g,222,34,98,28,14,"#E8E2FE");
         Art.Text(g,Install.Full?"完整更新包":"增量更新包",236,39,14,Art.Purple,true);
-        Art.Text(g,completed?"已更新至 1.2.6":"更新至 1.2.6",39,82,40,Art.Ink,true);
+        Art.Text(g,completed?"已更新至 1.2.8":"更新至 1.2.8",39,82,40,Art.Ink,true);
         Art.Text(g,completed?"请使用新版桌面快捷方式启动。":(Install.Full?"Windows x64  ·  无需旧版文件":"Windows x64  ·  仅支持 1.1.4 和 1.1.14"),43,152,17,Art.Body);
         Art.Scene(g,435,13,.55f);
         Art.Text(g,"本次更新",43,231,21,Art.Ink,true);
-        string[] points={"在左栏打开资产库，搜索、整理素材，按需保存成片。","单击卡片预览，拖入新文件替换，靠左或靠右插入排序。","视频自动选帧作封面，任务组按提交顺序独立编号。"};
+        string[] points={"按状态筛选任务，点击组标题栏统一回填。","额度不足按最终回执识别，也可手动标记。","双击记录文件改名，支持播放跳转和手动保存。"};
         for(int i=0;i<3;i++){Art.Dot(g,49,286+29*i,3.7f,i==1?"#15B095":Art.Purple);Art.Text(g,points[i],65,274+i*29,16,Art.Body);}
         Art.Bar(g,42,366,657);
         if(busy){
@@ -149,7 +149,7 @@ internal static class Program {
     [STAThread] public static void Main(){
         Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         bool first;
-        using(var mutex=new Mutex(true,@"Local\MuseSwitcher.CustomerUpdate.1.2.6",out first)){
+        using(var mutex=new Mutex(true,@"Local\MuseSwitcher.CustomerUpdate.1.2.8",out first)){
             if(!first){MessageBox.Show("更新程序已打开，请在任务栏中查看。","Muse 切号台");return;}
             try{Application.Run(new Window(Install.Current()));}
             catch(Exception ex){MessageBox.Show("无法启动更新程序："+ex.Message,"Muse 切号台",MessageBoxButtons.OK,MessageBoxIcon.Error);}

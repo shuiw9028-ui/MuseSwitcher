@@ -151,7 +151,8 @@ class AccountStore {
           accounts: parsed.accounts.filter(a => a && a.id && a.email).map((account) => {
             const clean = { ...account };
             // The old local weekly counter and its cooldown are intentionally
-            // dropped: quota is now driven only by Muse's actual feedback.
+            // dropped. Keep user pauses separate from service quota deadlines.
+            clean.manualQuotaBlocked = account.manualQuotaBlocked === true;
             if (Object.prototype.hasOwnProperty.call(clean, 'videoUsage')) {
               delete clean.videoUsage;
               migrated = true;
@@ -195,8 +196,8 @@ class AccountStore {
     try {
       fs.renameSync(temp, this.file);
     } catch {
-      fs.writeFileSync(this.file, JSON.stringify(this.data, null, 2), 'utf8');
       try { fs.unlinkSync(temp); } catch {}
+      throw new Error('账号配置写入失败，原文件已保留');
     }
   }
 
@@ -247,6 +248,16 @@ class AccountStore {
     account.lastUsedAt = Date.now();
     this.save();
     return true;
+  }
+
+  setManualQuota(id, blocked) {
+    const account = this.data.accounts.find(a=>a.id===id);
+    if (!account || typeof blocked !== 'boolean') return null;
+    const old = account.manualQuotaBlocked;
+    account.manualQuotaBlocked = blocked;
+    try { this.save(); }
+    catch (e) { account.manualQuotaBlocked=old; throw e; }
+    return {id,manualQuotaBlocked:blocked,quotaBlockedUntil:Number(account.quotaBlockedUntil)||0};
   }
 
   markVideoQuotaBlocked(id, until) {
@@ -317,6 +328,7 @@ class AccountStore {
       updatedAt: account.updatedAt || 0,
       lastUsedAt: account.lastUsedAt || 0,
       quotaBlockedUntil: Number(account.quotaBlockedUntil) || 0,
+      manualQuotaBlocked: account.manualQuotaBlocked === true,
       modelLimited: !!account.modelLimited,
       durationWarning: account.durationWarning || null,
     };

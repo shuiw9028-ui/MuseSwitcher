@@ -74,6 +74,8 @@
     view: 'accounts',
     jobs: [],
     jobsSelected: new Set(),
+    jobFilter: '',
+    history: {activeId:'default',files:[{id:'default',name:'未命名文件'}]},
     workers: new Map(),
     loginTasks: new Map(),
     loginBatch: { total: 0, done: 0, ok: 0, failed: 0 },
@@ -140,7 +142,50 @@
   }
 
   function quotaBlocked(account) {
-    return Number(account && account.quotaBlockedUntil || 0) > Date.now();
+    return !!account?.manualQuotaBlocked || Number(account?.quotaBlockedUntil || 0) > Date.now();
+  }
+
+  async function setQuotaFlag(id,blocked) {
+    const result = await window.museApp.setManualQuota(id,blocked);
+    if (!result?.ok) throw new Error(result?.error || '无法更新额度标记');
+    const current=state.accounts.find(a=>a.id===id);
+    if (current) {
+      current.manualQuotaBlocked=result.manualQuotaBlocked;
+      current.quotaBlockedUntil=result.quotaBlockedUntil;
+    }
+    renderAccountList();
+    renderStudioSummary();
+    scheduleJobs();
+    return {id,manualQuotaBlocked:result.manualQuotaBlocked,quotaBlockedUntil:result.quotaBlockedUntil,
+      quotaBlocked:quotaBlocked(result)};
+  }
+
+  function openQuotaDialog(id) {
+    const account=state.accounts.find(a=>a.id===id);
+    if (!account) return;
+    const dialog=$('quotaDialog'), confirm=$('quotaConfirm');
+    const manual=!!account.manualQuotaBlocked;
+    const auto=Number(account.quotaBlockedUntil)>Date.now();
+    $('quotaAccount').textContent=account.email;
+    $('quotaAutomatic').textContent=auto
+      ? 'Muse 已提示额度不足。本地自动暂停至 '+formatDateTime(account.quotaBlockedUntil)+'，解除手动标记不影响此限制。'
+      : '当前没有自动额度限制。';
+    $('quotaHelp').textContent=manual
+      ? '已手动标记为额度不足。解除后，账号符合其他条件时可再次接收新任务。'
+      : '标记后不再分配新任务，直到手动解除。已提交的任务和原片查收不受影响。';
+    confirm.textContent=manual?'解除手动标记':'标记额度不足';
+    confirm.disabled=false;
+    $('quotaCancel').onclick=$('quotaClose').onclick=()=>dialog.close();
+    confirm.onclick=async()=>{
+      confirm.disabled=true;
+      try {
+        const updated=await setQuotaFlag(id,!manual);
+        dialog.close();
+        toast(!manual?'已标记额度不足，暂停分配新任务':updated.quotaBlocked?'手动标记已解除，自动限制仍有效':'已解除手动标记','success');
+      } catch { toast('额度标记保存失败，请重试','error'); }
+      finally { confirm.disabled=false; }
+    };
+    dialog.showModal();
   }
 
   function statusFor(account) {
@@ -411,7 +456,7 @@
       const meta = document.createElement('div');
       meta.className = 'acc-meta';
       const st = statusFor(account);
-      card.classList.toggle('quota-empty', st.label === '额度不足');
+      card.classList.toggle('quota-empty', quotaBlocked(account));
       const dot = document.createElement('span');
       dot.className = `dot ${st.dot}`.trim();
       const label = document.createElement('span');
@@ -433,8 +478,20 @@
         metaText.textContent = st.meta;
         meta.append(sep, metaText);
       }
-      if (st.label === '额度不足') meta.title = '智能体提示该账号近 7 天视频额度不足，已暂时移出号池';
+      if (quotaBlocked(account)) meta.title=account.manualQuotaBlocked
+        ? '手动标记额度不足，已暂停新任务'
+        : 'Muse 提示额度不足，本地暂停至 '+formatDateTime(account.quotaBlockedUntil);
       if (st.label === '旧模型') meta.title = '该账号没有新视频模型，最长只能生成 10 秒；仅作为兜底使用';
+      const quotaBtn=makeEl('button','acc-quota',account.manualQuotaBlocked?'手动':'额度');
+      quotaBtn.type='button';
+      quotaBtn.title=account.manualQuotaBlocked?'解除手动额度标记':'查看额度状态或手动标记额度不足';
+      quotaBtn.setAttribute('aria-label',account.email+' · '+quotaBtn.title);
+      quotaBtn.setAttribute('aria-haspopup','dialog');
+      quotaBtn.classList.toggle('marked',!!account.manualQuotaBlocked);
+      const quotaSettings=e=>{e.preventDefault();e.stopPropagation();openQuotaDialog(account.id);};
+      quotaBtn.onclick=quotaSettings;
+      card.addEventListener('contextmenu',quotaSettings);
+      meta.append(quotaBtn);
       main.append(email, meta);
 
       const del = document.createElement('button');
@@ -525,6 +582,7 @@
       item.classList.add('out');
       setTimeout(() => item.remove(), 230);
     }, duration);
+    return item;
   }
 
   function showLoadingOverlay() {
@@ -2074,6 +2132,22 @@
     return parts.join(' · ') || (output.file || '视频文件');
   }
 
+  function outputChips(output) {
+    const box = makeEl('span','job-output-sub output-chips');
+    const dims = output.width && output.height ? output.width+'×'+output.height : '';
+    for (const [kind,label,value] of [
+      ['dimensions','分辨率',dims], ['duration','时长',formatVideoDuration(output.duration)],
+      ['size','大小',output.size && formatBytes(output.size)]
+    ]) {
+      if (!value) continue;
+      const chip = makeEl('span','output-chip output-'+kind,value);
+      chip.title = label+'：'+value;
+      box.append(chip);
+    }
+    if (!box.childElementCount) box.textContent = '视频文件';
+    return box;
+  }
+
   function selectableJob(job) {
     return ['succeeded', 'failed', 'canceled', 'pending_download'].includes(job.status);
   }
@@ -2244,7 +2318,15 @@
     segments.setAttribute('aria-hidden','true');
     for (const job of group) segments.append(makeEl('i',durationWarning(job) ? 'with-warning' : jobIsPartial(job) ? 'partial' : job.status));
     progress.append(segments,makeEl('span','',`已完成 ${done} / ${group.length}` + (warned ? ` · ${warned} 个时长异常` : '')));
-    heading.append(icon,makeEl('strong','',`任务组 ${number}`),chips,progress);
+    const recall=makeEl('button','mini-btn batch-recall');
+    recall.type='button';
+    recall.dataset.action='recall';
+    recall.dataset.jobId=first.id;
+    recall.title='将整组共用的提示词、素材和参数回填到工坊，保留当前并发设置';
+    recall.setAttribute('aria-label','回填任务组 '+number);
+    recall.innerHTML=ICONS.recall;
+    recall.append(document.createTextNode('回填'));
+    heading.append(icon,makeEl('strong','',`任务组 ${number}`),chips,progress,recall);
     header.append(heading,promptWithReferences(first));
     return header;
   }
@@ -2279,10 +2361,9 @@
       });
       (compact ? card : top).append(selectBox);
     }
-    const id = makeEl('span','job-id',`#${String(job.seq || 0).padStart(4, '0')}`);
     const status = makeEl('span', 'job-status');
     status.append(makeEl('i'), document.createTextNode(jobStatusText(job)));
-    top.append(makeEl('strong','job-video-label',`视频 ${job.groupIndex || 1}`),id,status);
+    top.append(makeEl('strong','job-video-label',`视频 ${job.groupIndex || 1}`),status);
     if (!compact) card.append(top);
 
     const meta = makeEl('div', 'job-meta');
@@ -2341,7 +2422,7 @@
         const info = makeEl('div', 'job-output-info');
         info.append(
           compact ? top : makeEl('div', 'job-output-title', `视频 ${job.groupIndex || output.index}`),
-          makeEl('div', 'job-output-sub', jobOutputSummary(output, false))
+          outputChips(output)
         );
         info.title = [output.exportPath,output.sourceName,output.file].filter(Boolean).join('\n');
         if (output.exportError) info.append(makeEl('div','export-error',output.exportError));
@@ -2422,16 +2503,6 @@
       retry.append(document.createTextNode('重试'));
       actions.append(retry);
     }
-    if (selectable) {
-      const recall = makeEl('button', 'mini-btn');
-      recall.type = 'button';
-      recall.dataset.action = 'recall';
-      recall.dataset.jobId = job.id;
-      recall.title = '把这条任务的提示词、素材和参数回填到编辑器';
-      recall.innerHTML = ICONS.recall;
-      recall.append(document.createTextNode('回填'));
-      actions.append(recall);
-    }
     const trace = makeEl('button', 'mini-btn');
     trace.type = 'button';
     trace.dataset.action = 'trace';
@@ -2444,42 +2515,178 @@
     return card;
   }
 
+  const fileOf = job => job.historyId || 'default';
+  const currentHistoryJobs = () => state.jobs.filter(job => fileOf(job) === state.history.activeId);
+  let historyKey = '';
+  function renderHistory() {
+    const {activeId,files} = state.history;
+    const groups = new Map(files.map(f=>[f.id,new Set()]));
+    for (const j of state.jobs) groups.get(fileOf(j))?.add(j.groupId || j.id);
+    // Keep the same DOM node when selecting an inactive file. Replacing
+    // the tab between two clicks prevents the browser from emitting dblclick.
+    const key = JSON.stringify(files.map(f=>[f.id,f.name]));
+    const tabs = $('historyTabs');
+    const selected = tabs.querySelector('[aria-pressed=true]')?.dataset.file;
+    if (key!==historyKey) {
+      const left=tabs.scrollLeft;
+      historyKey=key;
+      tabs.replaceChildren();
+      for (const f of files) {
+        const b = makeEl('button','history-tab');
+        b.type='button'; b.dataset.file=f.id;
+        b.append(makeEl('span','history-label',f.name),makeEl('span','history-count',''));
+        b.onclick=()=>{if (f.id!==state.history.activeId) changeHistory({action:'select',collection:f.id}).catch(e=>toast(e.message,'error'));};
+        tabs.append(b);
+      }
+      tabs.scrollLeft=left;
+    }
+    for (const [i,f] of files.entries()) {
+      const b=tabs.children[i], n=groups.get(f.id).size;
+      b.title=f.name+' · '+n+' 个任务组 · 双击重命名';
+      b.setAttribute('aria-pressed',String(activeId===f.id));
+      const count=b.querySelector('.history-count');
+      if (count.textContent!==String(n)) count.textContent=String(n);
+      if (activeId===f.id && selected!==activeId) {
+        const box=b.getBoundingClientRect(),pane=tabs.getBoundingClientRect();
+        if (box.left<pane.left) tabs.scrollLeft+=box.left-pane.left;
+        else if (box.right>pane.right) tabs.scrollLeft+=box.right-pane.right;
+      }
+    }
+    $('historyRemove').hidden = files.length===1 || !!groups.get(activeId)?.size;
+  }
+
+  async function changeHistory(input) {
+    const result = await window.museApp.historyAction(input);
+    if (!result?.ok) throw new Error(result?.error || '保存记录文件失败');
+    const moved = new Set(result.moved);
+    for (const job of state.jobs) if (moved.has(job.id)) job.historyId = result.destination;
+    if (result.history.activeId!==state.history.activeId) state.jobFilter='';
+    if (result.history.activeId!==state.history.activeId || moved.size) state.jobsSelected.clear();
+    state.history = result.history;
+    renderJobs();
+    return {activeId:state.history.activeId,files:state.history.files,moved:result.moved};
+  }
+
+  function initHistory() {
+    const dialog = $('historyDialog'), name = $('historyName'), choices = $('historyChoices');
+    let input, pending=false;
+    function open(action, fileId=state.history.activeId) {
+      const {files,activeId} = state.history;
+      const current = files.find(f=>f.id===fileId);
+      if (!current || dialog.open) return;
+      input = {action,collection:fileId};
+      const move = action==='move';
+      const labels = {
+        create:['新建记录文件','新提交的任务组将归入这里，已有任务不变。','创建并切换'],
+        rename:['重命名文件','只修改记录文件名，不改变视频保存路径。','保存'],
+        remove:['删除空文件','确定删除「'+current.name+'」？','删除'],
+        move:['移至其他文件','同一任务组的视频会一起移动，原片位置不变。','移动']
+      };
+      const [title,hint,confirm]=labels[action];
+      $('historyTitle').textContent=title; $('historyHint').textContent=hint;
+      $('historyConfirm').textContent=confirm; $('historyError').textContent='';
+      name.hidden=move || action==='remove'; name.value=action==='rename'?current.name:'';
+      choices.hidden=!move; choices.replaceChildren();
+      if (move) {
+        input.ids=[...state.jobsSelected];
+        const others=files.filter(f=>f.id!==activeId);
+        input.collection=others[0]?.id;
+        for (const f of others) {
+          const label=makeEl('label',''),radio=document.createElement('input');
+          radio.type='radio';radio.name='destination';radio.checked=input.collection===f.id;
+          radio.onchange=()=>{input.collection=f.id;};
+          label.append(radio,makeEl('span','',f.name));choices.append(label);
+        }
+      }
+      dialog.showModal();
+      if (!name.hidden) name.select();
+    }
+    $('historyTabs').addEventListener('dblclick',e=>{
+      const tab=e.target.closest('.history-tab');
+      if(tab) open('rename',tab.dataset.file);
+    });
+    $('historyTabs').addEventListener('keydown',e=>{
+      if (e.key==='F2' && e.target.matches('.history-tab')) {
+        e.preventDefault();open('rename',e.target.dataset.file);
+      }
+    });
+    $('historyNew').onclick=()=>open('create');
+    $('historyRename').onclick=()=>open('rename');
+    $('historyRemove').onclick=()=>open('remove');
+    $('historyMove').onclick=()=>open('move');
+    $('historyCancel').onclick=$('historyClose').onclick=()=>dialog.close();
+    $('historyForm').onsubmit=async e=>{
+      e.preventDefault();
+      if (pending) return;
+      pending=true; $('historyConfirm').disabled=true;
+      try {
+        await changeHistory({...input,name:name.value});
+        dialog.close();
+        if (input.action==='move') toast('任务组已移至目标文件');
+      } catch (error) { $('historyError').textContent=error.message; }
+      finally { pending=false; $('historyConfirm').disabled=false; }
+    };
+  }
+
+  const jobFilters = [
+    ['running','进行中',j=>j.status==='running'],
+    ['queued','排队',j=>j.status==='queued'],
+    ['done','已完成',j=>j.status==='succeeded'],
+    ['uncertain','待确认',j=>j.status==='pending_download' && j.stage==='unconfirmed'],
+    ['pending','待取回',j=>j.status==='pending_download' && j.stage!=='unconfirmed'],
+    ['canceled','已取消',j=>j.status==='canceled'],
+    ['failed','失败',j=>j.status==='failed'],
+    ['warning','时长异常',durationWarning],
+  ];
+  function inJobFilter(job) {
+    const filter=jobFilters.find(([key])=>key===state.jobFilter);
+    return !filter || !!filter[2](job);
+  }
+  function selectedHistoryJobs() { return currentHistoryJobs().filter(inJobFilter); }
+  let deferredJobList = false;
   function renderJobs() {
+    // Workers still update the model. Avoid recreating every cover while
+    // the player is consuming the decoder and the list is behind it.
+    if (state.currentVideo) { deferredJobList = true; return; }
+    deferredJobList = false;
     const list = $('jobList');
     if (!list) return;
-    const jobs = [...state.jobs].sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0));
-    const running = state.jobs.filter((job) => job.status === 'running').length;
-    const queued = state.jobs.filter((job) => job.status === 'queued').length;
-    const succeeded = state.jobs.filter((job) => job.status === 'succeeded').length;
-    const warned = state.jobs.filter(durationWarning).length;
-    const pending = state.jobs.filter((job) => job.status === 'pending_download' && job.stage !== 'unconfirmed').length;
-    const uncertain = state.jobs.filter((job) => job.status === 'pending_download' && job.stage === 'unconfirmed').length;
-    const failed = state.jobs.filter((job) => job.status === 'failed').length;
+    renderHistory();
+    const fileJobs = currentHistoryJobs().sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0));
+    const jobs = fileJobs.filter(inJobFilter);
     const summary = $('jobsSummary');
     summary.replaceChildren();
-    for (const [kind, label, count] of [
-      ['running','进行中',running],['queued','排队',queued],['done','已完成',succeeded],
-      ['uncertain','待确认',uncertain],['pending','待取回',pending],
-      ['failed','失败',failed],['warning','时长异常',warned]
-    ]) {
-      if (!count) continue;
-      const stat = makeEl('span','job-stat stat-'+kind);
+    for (const [kind,label,matches] of jobFilters) {
+      const count=fileJobs.filter(matches).length;
+      const pressed=state.jobFilter===kind;
+      if (!count && !pressed) continue;
+      const stat = makeEl('button','job-stat stat-'+kind);
+      stat.type='button';
+      stat.dataset.filter=kind;
+      stat.setAttribute('aria-pressed',String(pressed));
+      stat.title=pressed?'再次点击取消筛选':'只看'+label;
       if (kind === 'warning') {
-        stat.title = '已计入已完成，原片仍可查看和保存';
-        stat.setAttribute('aria-label',warned+' 个时长异常，已计入已完成');
+        stat.title += ' · 已计入已完成，原片仍可查看和保存';
+        stat.setAttribute('aria-label',count+' 个时长异常，已计入已完成');
       }
       stat.append(makeEl('strong','',String(count)),makeEl('span','',label));
       summary.append(stat);
     }
+    if (state.jobFilter) {
+      const reset=makeEl('button','reset-job-filter','全部 ×');
+      reset.title='清除状态筛选';
+      reset.type='button';reset.dataset.filter='';
+      summary.append(reset);
+    }
     list.replaceChildren();
     if (!jobs.length) {
-      list.append(makeEl('div', 'jobs-empty', '还没有生成任务'));
+      list.append(makeEl('div', 'jobs-empty', state.jobFilter?'没有符合筛选条件的任务，点击「全部」查看其他状态':'还没有生成任务'));
       updateJobSelectionUi();
       return;
     }
     const fragment = document.createDocumentFragment();
     const groups = new Map();
-    for (const job of jobs) {
+    for (const job of fileJobs) {
       const id = job.groupId || job.id;
       if (!groups.has(id)) groups.set(id, []);
       groups.get(id).push(job);
@@ -2487,13 +2694,14 @@
     const shown = [];
     for (const group of groups.values()) {
       if (shown.length >= 80) break;
-      shown.push(...group);
-      const first = group[group.length-1];
-      const block = makeEl('section','job-batch');
       group.reverse();
-      block.append(batchHeader(first,group));
-      for (const child of group) block.append(createJobCard(child));
-
+      const visible = group.filter(inJobFilter);
+      if (!visible.length) continue;
+      shown.push(...visible);
+      const block = makeEl('section','job-batch');
+      // Header and recall describe the original submission, not a filtered subset.
+      block.append(batchHeader(group[0],group));
+      for (const child of visible) block.append(createJobCard(child));
       fragment.append(block);
     }
     list.append(fragment);
@@ -2504,7 +2712,7 @@
   }
 
   function updateJobSelectionUi() {
-    const eligible = state.jobs.filter(selectableJob);
+    const eligible = selectedHistoryJobs().filter(selectableJob);
     const eligibleIds = new Set(eligible.map((job) => job.id));
     for (const id of [...state.jobsSelected]) {
       if (!eligibleIds.has(id)) state.jobsSelected.delete(id);
@@ -2517,6 +2725,7 @@
       const card = box.closest('.job-card');
       if (card) card.classList.toggle('selected', checked);
     }
+    $('historyMove').hidden = !count || state.history.files.length < 2;
     const selectAll = $('selectAllJobs');
     const label = $('selectAllJobsLabel');
     const button = $('cleanSelectionBtn');
@@ -2556,16 +2765,19 @@
     const output = (job.outputs || []).find((item) => Number(item.index) === Number(outputIndex));
     if (!output) return;
     const player = $('videoPlayer');
+    if (state.currentVideo?.jobId === job.id && player.getAttribute('src') === output.url &&
+        !$('videoModal').classList.contains('hidden') && !player.error) return;
     state.currentVideo = { jobId: job.id, output };
-    $('videoModalTitle').textContent = `${job.id} · 视频 ${output.index}`;
-    const meta = [];
-    if (job.accountEmail) meta.push(job.accountEmail);
-    const summary = jobOutputSummary(output);
-    if (summary) meta.push(summary);
-    $('videoModalMeta').textContent = meta.join(' · ');
+    const group = job.groupSeq ? '任务组 '+String(job.groupSeq).padStart(4,'0')+' · ' : '';
+    $('videoModalTitle').textContent = group+'视频 '+(job.groupIndex || output.index);
+    const meta = $('videoModalMeta');
+    const name = output.exportPath?.split(/[\\/]/).pop() || output.sourceName || output.file;
+    meta.replaceChildren(outputChips(output));
+    const detail = [job.accountEmail,name].filter(Boolean).join(' · ');
+    meta.title = detail;
+    meta.append(makeEl('span','video-file-caption',detail));
     player.pause();
     player.src = output.url;
-    player.load();
     $('videoModal').classList.remove('hidden');
     const play = player.play();
     if (play && typeof play.catch === 'function') play.catch(() => {});
@@ -2578,6 +2790,7 @@
     try { player.load(); } catch {}
     state.currentVideo = null;
     $('videoModal').classList.add('hidden');
+    if (deferredJobList) renderJobs();
   }
 
   async function saveOutputAs(job, output) {
@@ -2657,7 +2870,8 @@
     const status = traceSection('任务');
     const grid = makeEl('div', 'trace-grid');
     traceKv(grid, '状态', jobStatusText(job) + (job.attempts > 1 ? `（第 ${job.attempts} 次尝试）` : ''));
-    traceKv(grid, '任务编号', job.id);
+    traceKv(grid, '记录文件', state.history.files.find(f=>f.id===fileOf(job))?.name || '未命名文件');
+    traceKv(grid, '任务编号', '#' + job.id.replace(/^j/,'') + ' · ' + job.id);
     traceKv(grid, '生成账号', job.accountEmail || '未分配');
     traceKv(grid, '创建时间', formatDateTime(job.createdAt));
     traceKv(grid, '开始时间', formatDateTime(job.startedAt));
@@ -3034,7 +3248,7 @@
       $('composerPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
       placeCaretAtEnd();
     } catch {}
-    toast(`已回填 ${job.id} 的参数`, 'success', 2200);
+    toast('已回填任务组 '+String(job.groupSeq).padStart(4,'0')+' 的参数', 'success', 2200);
   }
 
   function openCleanJobsModal() {
@@ -3317,7 +3531,10 @@
     const transient = ['requesting_media','waiting_media'].includes(stage);
     const samePhase = worker.lastPersistStage === stage ||
       (transient && worker.lastPersistStage === 'waiting_media' && stage === 'requesting_media');
-    const significant = !samePhase || !worker.lastPersistAt ||
+    const initialPreview = stage==='waiting_media' && !worker.previewNoted &&
+      /预览 [1-9]/.test(detail) && now-(worker.lastPersistAt||0)>=4500;
+    if (initialPreview) worker.previewNoted=true;
+    const significant = initialPreview || !samePhase || !worker.lastPersistAt ||
       now-worker.lastPersistAt >= (MEDIA_STAGES.has(stage) ? 60000 : 9000);
     if (significant && job && job.status === 'running') {
       worker.lastPersistStage = stage;
@@ -3377,7 +3594,6 @@
     const head = makeEl('div', 'worker-head');
     const email = makeEl('span', 'worker-email', account.email);
     email.title = account.email;
-    const jobId = makeEl('span', 'worker-jobid', `#${String(job.seq || 0).padStart(4, '0')}`);
     const stateWrap = makeEl('span', 'worker-state');
     stateWrap.append(makeEl('i', 'worker-dot'), makeEl('span', '', '正在启动'));
     const focusBtn = makeEl('button', 'worker-focus-btn');
@@ -3389,7 +3605,7 @@
       event.stopPropagation();
       toggleWorkerFocus(worker);
     });
-    head.append(email, jobId, stateWrap, focusBtn);
+    head.append(email, stateWrap, focusBtn);
     // Cover only overview thumbnails; focused pages remain interactive.
     const pick = makeEl('button','worker-pick');
     pick.type = 'button';
@@ -3605,7 +3821,10 @@
     const message = (payload && payload.message) || 'Muse 没有返回视频';
     const modelLimited = !!(payload && payload.modelLimited);
     if (payload?.kind === 'unconfirmed') worker.awaitingResult = true;
-    if ((payload?.kind === 'generation' && payload.terminal) ||
+    // An explicit quota reply is a failed job, even during manual lookup.
+    // finishWorkerFailure still preserves any verified partial output.
+    if ((payload?.kind === 'quota' && payload.quota) ||
+        (payload?.kind === 'generation' && payload.terminal) ||
         (worker.recheckUntil && ['quota', 'generation'].includes(payload?.kind))) {
       await finishWorkerFailure(worker, message, { confirmedFailure: true, quota: !!payload.quota, modelLimited, stage: payload.kind });
       return;
@@ -3847,6 +4066,10 @@
           modelLimited: !!options.modelLimited,
         });
       } catch {}
+    }
+    if (result?.quotaBlockedUntil) {
+      const account = state.accounts.find(a=>a.id===result.accountId);
+      if (account) account.quotaBlockedUntil = result.quotaBlockedUntil;
     }
     if (result && result.ok && result.job) updateJobFromServer(result.job);
     else if (job) {
@@ -4830,11 +5053,20 @@
       else if (action === 'monitor') openMonitorForJob(job.id);
     });
 
+    initHistory();
+    $('jobsSummary').addEventListener('click',e=>{
+      const stat=e.target.closest('button[data-filter]');
+      if(!stat) return;
+      state.jobFilter=state.jobFilter===stat.dataset.filter?'':stat.dataset.filter;
+      state.jobsSelected.clear();
+      renderJobs();
+      $('jobsSummary').querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+    });
     $('selectAllJobs').addEventListener('change', () => {
       const checked = $('selectAllJobs').checked;
       state.jobsSelected.clear();
       if (checked) {
-        for (const job of state.jobs) {
+        for (const job of selectedHistoryJobs()) {
           if (selectableJob(job)) {
             state.jobsSelected.add(job.id);
           }
@@ -4906,7 +5138,7 @@
     $('navHome').addEventListener('click', () => navigateWebview('home'));
 
     document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || $('unlinkDialog').open || $('libraryDialog').open || $('referenceDialog').open || $('agentDialog').open || $('saveDialog').open || $('morePanel').matches(':popover-open')) return;
+      if (event.key !== 'Escape' || $('quotaDialog').open || $('historyDialog').open || $('unlinkDialog').open || $('libraryDialog').open || $('referenceDialog').open || $('agentDialog').open || $('saveDialog').open || $('morePanel').matches(':popover-open')) return;
       if (openUiSelectRoot) {
         closeUiSelect(openUiSelectRoot, true);
         return;
@@ -5439,20 +5671,17 @@
     }
     return new Promise((resolve, reject) => {
       const video = document.createElement('video');
-      // A streamed custom protocol need not support byte-range seeks. Read
-      // the local clip as a seekable blob before selecting the middle frame.
-      const controller = new AbortController();
-      let objectUrl, finished = false;
+      // Same byte-range source as the player; don't materialize a second full clip.
+      let finished = false;
+      video.crossOrigin = 'anonymous';
       const timer = setTimeout(() => finish(), 30000);
       function finish(frame, reason = '读取超时') {
         if (finished) return;
         finished = true;
-        controller.abort();
         clearTimeout(timer);
         video.onloadedmetadata = video.onseeked = video.onerror = null;
         video.removeAttribute('src');
         video.load();
-        if (objectUrl) URL.revokeObjectURL(objectUrl);
         if (frame) resolve(frame);
         else reject(new Error('无法解码预览帧：'+reason));
       }
@@ -5474,16 +5703,7 @@
           finish({seconds:video.currentTime, jpeg:canvas.toDataURL('image/jpeg',0.82).split(',')[1]});
         } catch (err) { finish(null, err.name); }
       };
-      fetch('muse-media://output/' + job.id + '/' + output.file, {signal:controller.signal,cache:'no-store'})
-        .then(response => {
-          if (!response.ok) throw new Error();
-          return response.blob();
-        })
-        .then(blob => {
-          if (finished) return;
-          objectUrl = URL.createObjectURL(blob);
-          video.src = objectUrl;
-        }).catch(() => finish(null,'读取本地原片失败'));
+      video.src = 'muse-media://output/' + job.id + '/' + output.file;
     });
   }
 
@@ -5603,6 +5823,7 @@
         assets:assets.map(({id,type,name,size})=>({id,type,name,size}))};
     };
     switch(command) {
+      case 'history action': return changeHistory(p);
       case 'library measure':
         await assetLibrary.measure(p.items);
         return {ok:true};
@@ -5616,11 +5837,14 @@
         applyList(response);renderAll();scheduleJobs();
         return {updated:true};
       }
+      case 'accounts mark-quota': return setQuotaFlag(p.id,true);
+      case 'accounts clear-quota': return setQuotaFlag(p.id,false);
       case 'accounts list': {
         const list=await window.museApp.listAccounts();
         return {activeId:list.activeId,accounts:list.accounts.map(a=>({
           id:a.id,email:a.email,hasSession:a.hasSession,modelLimited:a.modelLimited,
-          quotaBlockedUntil:a.quotaBlockedUntil,busy:busy(a),eligible:accountBaseEligible(a),
+          quotaBlockedUntil:a.quotaBlockedUntil,manualQuotaBlocked:!!a.manualQuotaBlocked,quotaBlocked:quotaBlocked(a),
+          busy:busy(a),eligible:accountBaseEligible(a),
           durationWarning:a.durationWarning || null,lowPriority:!!a.durationWarning,
           jobId:workerForAccount(a.id)?.jobId || null
         }))};
@@ -5744,6 +5968,15 @@
       document.body.innerHTML = '<div style="padding:40px;color:#fff;font-family:sans-serif">应用初始化失败：preload 未加载。</div>';
       return;
     }
+    window.museApp.onDownloadNotice(({message,type,fallback})=>{
+      const notice=toast(message,type,fallback?16000:type==='success'?7500:4400);
+      if (fallback) {
+        const action=makeEl('button','mini-btn','另存视频');
+        action.type='button';
+        action.onclick=()=>{notice.remove();window.museApp.savePreview(fallback);};
+        notice.append(action);
+      }
+    });
     state.info = await window.museApp.appInfo();
     $('appVersion').textContent = `v${state.info.version}`;
     document.title = `Muse 切号台 v${state.info.version}`;
@@ -5751,6 +5984,7 @@
     applyList(list);
     try {
       const storedJobs = await window.museApp.listJobs();
+      if (storedJobs?.history?.files?.length) state.history=storedJobs.history;
       if (storedJobs && storedJobs.ok && Array.isArray(storedJobs.jobs)) state.jobs = storedJobs.jobs;
     } catch {}
     bindEvents();

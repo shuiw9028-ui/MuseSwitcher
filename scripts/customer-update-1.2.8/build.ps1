@@ -4,7 +4,7 @@ $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $flags=@('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Core.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/win32icon:icon.ico','/win32manifest:updater.manifest','/resource:files.tsv,files','/resource:icon-256.png,logo','/resource:icon.ico,ico')
 foreach ($mode in 'Delta','Full'){
  $payload=if($mode -eq 'Full'){'full.zip'}else{'delta.zip'}
- $name='MuseSwitcher-Update-1.2.6-'+$mode+'.exe'
+ $name='MuseSwitcher-Update-1.2.8-'+$mode+'.exe'
  & $csc @flags "/define:$($mode.ToUpperInvariant())" "/resource:$payload,payload" "/out:$name" Update.cs Form.cs Art.cs
  if($LASTEXITCODE){throw "$mode build failed"}
  Get-Item $name|select Name,Length

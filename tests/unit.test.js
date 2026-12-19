@@ -236,6 +236,13 @@ test('quota is driven by agent feedback and legacy local counters are dropped', 
     const reopened = new AccountStore({ dataDir: dir, safeStorage: fsSafe });
     reopened.init();
     assert.equal(reopened.list().accounts[0].quotaBlockedUntil, blocked.quotaBlockedUntil);
+    const id=reopened.list().accounts[0].id;
+    assert.equal(reopened.setManualQuota(id,'false'),null);
+    assert.equal(reopened.setManualQuota(id,true).manualQuotaBlocked,true);
+    reopened.init();
+    assert.equal(reopened.list().accounts[0].manualQuotaBlocked,true);
+    assert.equal(reopened.setManualQuota(id,false).quotaBlockedUntil,blocked.quotaBlockedUntil);
+    assert.equal(reopened.list().accounts[0].manualQuotaBlocked,false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -568,6 +575,9 @@ test('queued jobs can be canceled while keeping their records', () => {
       const inbox={expected:1,endMarker:'【最高指令结束·m-test】',jobId:'j0010',indices:new Set(),outputs:[]};
       return scope.waitForNewVideoCards({baseline:{nodes:new Set()},inbox,token:1,recheckUntil:opts.recheck?105000:0,retrieveOnly:!!opts.recheck});
     }
+    const mixed='生成中｜已受理，完成后发送视频\n你已达到每周视频生成数量上限。\n额度不足｜过去7天视频生成额度已达上限';
+    await assert.rejects(run(mixed,{thinking:true,recheck:true}),e=>e.kind==='quota' && e.extra.terminal);
+    assert.equal((await run(mixed,{thinking:true,at:2200})).outputs[0],'result');
     await assert.rejects(run('未确认送达'),e=>e.kind==='recheck');
     await assert.rejects(run('未送达'),e=>e.kind==='delivery');
     assert.equal((await run('未确认送达',{at:14000})).outputs[0],'result');
@@ -604,6 +614,16 @@ test('queued jobs can be canceled while keeping their records', () => {
       assert.equal(read(raw).failure,false,raw);
     }
     assert.equal(read('生成失败｜每周视频生成额度已用尽').quota,true);
+    const banner='你已达到每周视频生成数量上限。立即升级即可创建更多视频。';
+    const receipt='额度不足｜过去7天视频生成额度已达上限';
+    for(const combined of ['生成中｜已受理，完成后发送视频'+banner+receipt, '生成中｜已受理'+receipt,
+      '生成中｜已受理\n'+receipt+'\n生成中｜已受理', '【任务结果·m-abc】额度不足｜过去7天视频生成额度已达上限']) {
+      assert.equal(read(combined).quota,true);
+      assert.equal(read(combined).started,false);
+      assert.equal(read(combined).message,'视频额度不足：该账号已达到每周视频生成上限。');
+    }
+    for(const unrelated of ['固定格式：'+receipt,'【任务结果·m-other】  '+receipt,'【任务结果·m-other】生成中｜'+banner,
+      '本次不是额度不足｜无需升级']) assert.equal(read(unrelated).quota,false,unrelated);
   });
 
   test('same-task receipts and plain weekly quota; ignore noise, wrong IDs, negation and neutral quota words', () => {

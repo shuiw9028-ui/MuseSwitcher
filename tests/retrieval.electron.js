@@ -100,6 +100,9 @@ function simulatedPage(route) {
 }
 if (delivery==='save-failure') jobs.find(j=>j.seq===18).exportSettings={directory:dir+'-unavailable'};
 if (testAccess || ['studio','prompt','file-import'].includes(delivery)) jobs.splice(jobs.findIndex(j => j.seq === 18),1);
+if (delivery==='quota-retrieve') {
+  Object.assign(jobs.find(j=>j.seq===18),{status:'pending_download',stage:'unconfirmed',accountId:'fixture',startedAt:2000,finishedAt:34000});
+}
 if (delivery==='failure-resume') {
   Object.assign(jobs.find(j=>j.seq===18),{status:'running',stage:'generating',accountId:'fixture',startedAt:Date.now()-230000,
     trace:[{stage:'sent',text:'已看到任务消息，等待视频'}]});
@@ -130,7 +133,7 @@ partial.outputs = [{index:1,file:'video-1.mp4',url:'muse-media://output/j0014/vi
 fs.mkdirSync(file('generations/j0014'), {recursive:true});
 fs.writeFileSync(file('generations/j0014/video-1.mp4'), sample);
 const previous = fs.statSync(file('generations/j0014/video-1.mp4')).mtimeMs;
-if (delivery==='gallery') {
+if (['panel','gallery'].includes(delivery)) {
   jobs.length=0;
   fs.writeFileSync(file('studio-draft.json'), JSON.stringify({
     version:1,params:{ratio:'16:9',duration:4,more:{subtitles:false,bgm:false,language:''}},
@@ -153,7 +156,7 @@ if (delivery==='gallery') {
 }
 fs.writeFileSync(file('jobs.json'), JSON.stringify({version:1,nextSeq:20,jobs}));
 const exportRoot = dir+'-videos';
-const accounts = Array.from({length:['studio','gallery'].includes(delivery) ? 6 : 1},(_,i)=>({
+const accounts = Array.from({length:['studio','gallery','panel'].includes(delivery) ? 6 : 1},(_,i)=>({
   id:i ? 'fixture'+i : 'fixture',email:'fixture'+i+'@example.invalid',passwordCipher:'offline-dummy',
   modelLimited:i>=2 && i<5,quotaBlockedUntil:i===5 ? Date.now()+3600000 : 0,
 }));
@@ -260,6 +263,12 @@ function page() {
         },6500);
       }`;
     }
+  } else if (n===18 && delivery==='quota-retrieve') {
+    body='<div class="with-sidebar"><div role="log">'+body+'<div class="hatch-chat-groupable-bubble">生成中｜已受理，完成后发送视频</div>'+
+      '<div data-testid="hatch-composer-stop-button">停止</div>'+
+      '<div role="button"><div>你已达到每周视频生成数量上限。立即升级即可创建更多视频。</div><button>升级</button></div>'+
+      '<div class="hatch-chat-groupable-bubble"><div role="button">额度不足｜过去7天视频生成额度已达上限</div></div></div>'+
+      '<div class="sidebar">生成失败｜其他历史任务</div></div>';
   } else if (n === 18 && ['quota','receipt','foreign'].includes(delivery)) {
     body = turn(9)+other;
     let reply = '<div data-message-author-role="assistant">已开始生成。</div>';
@@ -448,6 +457,69 @@ async function main() {
     await until(()=>get(n).status!=='running',limit);
     await wait(220);
   };
+  if (delivery==='panel') {
+    await until(()=>exec("document.querySelectorAll('.job-card').length===9"));
+    const result=await exec(`(async()=>{
+      const $=s=>document.querySelector(s), count=s=>document.querySelectorAll(s).length;
+      const click=s=>$(s).click();
+      const wait=async fn=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,40));}throw Error('wait: '+fn);};
+      const checks=[count('.batch-recall'),count('.job-card [data-action=recall]')];
+      click('.stat-failed strong');
+      checks.push(count('.job-card'),$('.job-card').dataset.jobId,$('.batch-progress').textContent,
+        $('.stat-failed').getAttribute('aria-pressed'),$('.stat-done strong').textContent);
+      click('#selectAllJobs');
+      checks.push($('#cleanSelectionBtn').textContent);
+      click('.stat-done');
+      checks.push(count('.job-card'),count('.job-select:checked'),$('#cleanSelectionBtn').disabled);
+      click('.stat-done');checks.push(count('.job-card'));
+      click('.stat-failed');click('.reset-job-filter');checks.push(count('.job-card'));
+      click('#historyNew');$('#historyName').value='片段二';click('#historyConfirm');
+      await wait(()=>!$('#historyDialog').open&&count('.history-tab')===2);
+      const old=$('.history-tab');
+      old.click();await wait(()=>old.getAttribute('aria-pressed')==='true');
+      checks.push(old.isConnected);
+      old.querySelector('span').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+      checks.push($('#historyDialog').open,$('#historyName').value);
+      $('#historyName').value='片段一';click('#historyConfirm');
+      await wait(()=>!$('#historyDialog').open);
+      checks.push($('.history-tab .history-label').textContent,count('.job-card'));
+      const card='.account-card[data-id=fixture1]';
+      click(card+' .acc-quota');
+      checks.push($('#quotaDialog').open,$('#quotaAccount').textContent);
+      click('#quotaConfirm');await wait(()=>!$('#quotaDialog').open);
+      checks.push($(card).classList.contains('quota-empty'),$(card+' .acc-quota').textContent,$('.account-card.active').dataset.id);
+      $(card).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+      checks.push($('#quotaConfirm').textContent);
+      click('#quotaConfirm');await wait(()=>!$('#quotaDialog').open);
+      checks.push($(card).classList.contains('quota-empty'));
+      click('.account-card[data-id=fixture5] .acc-quota');
+      checks.push($('#quotaAutomatic').textContent.includes('自动暂停至'));
+      click('#quotaCancel');
+      return checks;
+    })()`);
+    console.log('panel checks',JSON.stringify(result));
+    assert.deepEqual(result,[3,0,1,'j0015','已完成 2 / 3','true','8','清理 (1)',8,0,true,9,9,true,true,'未命名文件','片段一',9,true,'fixture1@example.invalid',true,'手动','fixture','解除手动标记',false,true]);
+    assert.equal(calls.filter(([,p])=>p==='/sent').length,0);
+    console.log('PASS status filters, scoped select-all, grouped recall, inactive double-click rename, manual quota on/off and no account switch');
+    return;
+  }
+  if (delivery==='quota-retrieve') {
+    await run(18);
+    const j=get(18);
+    assert.equal(j.status,'failed');
+    assert.equal(j.stage,'quota');
+    assert.equal(j.quotaError,true);
+    assert.equal(j.attempts,1);
+    assert.equal(j.finishedAt,34000);
+    assert.equal(j.trace.filter(t=>t.stage==='quota').length,1);
+    assert.equal(j.error,'视频额度不足：该账号已达到每周视频生成上限。');
+    assert.equal(calls.filter(([,p])=>p==='/sent'||p==='/wrong.mp4').length,0);
+    assert.ok(JSON.parse(fs.readFileSync(file('accounts.json'))).accounts[0].quotaBlockedUntil>Date.now());
+    await until(()=>exec("!!document.querySelector('.account-card.quota-empty')"));
+    assert.equal(await exec("document.querySelector('.job-card[data-job-id=j0018] .job-status').textContent"),'额度不足');
+    console.log('PASS weekly quota on retrieval after acknowledgement + stale busy, no resend, no duplicate trace');
+    return;
+  }
   if (delivery==='gallery') {
     const q = selector => 'document.querySelector('+JSON.stringify(selector)+')';
     const shot = async (name,sel) => {
@@ -677,7 +749,8 @@ async function main() {
       assert.match(job.promptFinal,/字幕：开启.*\n背景音乐（BGM）：关闭.*\n人物语言：日语.*\n【素材引用】/);
       assert.ok(sentPrompts.includes(job.promptFinal));
       assert.match(job.promptFinal,/数量：1 个视频/);
-      const expected = path.join(exportRoot,'雪国_0020','镜头_0'+(n-19)+'.mp4');
+      assert.equal(job.groupSeq,10); // nine earlier groups; task numbers start at 20.
+      const expected = path.join(exportRoot,'雪国_0010','镜头_0'+(n-19)+'.mp4');
       assert.equal(job.outputs[0].exportPath,expected);
       assert.ok(fs.readFileSync(expected).equals(blue));
     }
@@ -687,7 +760,7 @@ async function main() {
     assert.equal(await exec("document.querySelector('#more-bgm').checked"),false);
     assert.equal(await exec("document.querySelector('#more-language').checked"),true);
     assert.equal(await exec("document.querySelector('#trigger-language').textContent"),'自动');
-    await click(20,'recall');
+    await exec("document.querySelector('.job-card[data-job-id=j0020]').closest('.job-batch').querySelector('.batch-recall').click()");
     await until(()=>exec("document.querySelector('#more-subtitles').checked"));
     assert.equal(await exec("document.querySelector('#choose-language').value"),'日语');
     assert.equal(await exec("document.querySelector('#trigger-language').textContent"),'日语');

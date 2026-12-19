@@ -57,7 +57,7 @@ class Check {
             File.WriteAllText(Path.Combine(fixture,"studio-draft.json"),"{\"version\":1,\"promptTokens\":[{\"type\":\"text\",\"text\":\"legacy draft\"}],\"assets\":[]}");
             string profileBefore=Snapshot(fixture);
             bool full=mode=="full";
-            var assembly=Assembly.LoadFrom(Path.Combine(work,"MuseSwitcher-Update-1.2.6-"+(full?"Full":"Delta")+".exe"));
+            var assembly=Assembly.LoadFrom(Path.Combine(work,"MuseSwitcher-Update-1.2.8-"+(full?"Full":"Delta")+".exe"));
             install=assembly.GetType("MuseUpdate.Install");
             var engine=Engine(false);
             string link=Path.Combine(desktop,"Muse 切号台.lnk");
@@ -99,8 +99,8 @@ class Check {
                 if(Hash(Path.Combine(dest,parts[0]))!=parts[2])throw new IOException("Wrong file "+parts[0]);
             }
             Require(files.Length==80 && Directory.GetFiles(dest,"*",SearchOption.AllDirectories).Length==80,"all 80 files match the complete release");
-            Require(FileVersionInfo.GetVersionInfo(target).ProductVersion=="1.2.6","GUI 1.2.6");
-            Require(FileVersionInfo.GetVersionInfo(Path.Combine(dest,"muse.exe")).FileVersion=="1.2.6.0","CLI 1.2.6");
+            Require(FileVersionInfo.GetVersionInfo(target).ProductVersion=="1.2.8","GUI 1.2.8");
+            Require(FileVersionInfo.GetVersionInfo(Path.Combine(dest,"muse.exe")).FileVersion=="1.2.8.0","CLI 1.2.8");
             dynamic newer=ws.CreateShortcut(Get(engine,"Shortcut"));
             Require((string)newer.TargetPath==target && File.Exists(((string)newer.IconLocation).Split(',')[0]),"desktop link and icon");
             Marshal.FinalReleaseComObject(newer);Marshal.FinalReleaseComObject(ws);

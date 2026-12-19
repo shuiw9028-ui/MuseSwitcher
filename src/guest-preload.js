@@ -823,10 +823,17 @@ function readVideoFeedback(raw, endMarker) {
   const id = String(endMarker).match(/【最高指令结束·(m-[a-z0-9]+)】/i)?.[1];
   const plain = [];
   let receipt = null;
+  let quotaReceipt = null;
   const text = String(raw || '').split(REPLY_FOOTER,1)[0].slice(0,12000)
     .replace(/[\u200b-\u200d\ufeff]/g,'').replace(/\*\*/g,'')
     .replace(/(【任务结果·m-[a-z0-9]+】)\s*\r?\n\s*(?=生成中|已完成|额度不足|生成失败)/gi,'$1')
-    .replace(/(生成失败|生成中|已完成|额度不足)\s*([｜|丨])\s*/g,'$1$2');
+    .replace(/(生成失败|生成中|已完成|额度不足)\s*([｜|丨])\s*/g,'$1$2')
+    .replace(/^(?:回执规则|固定格式|状态只选一项|提交规则).*$/gm,'')
+    .replace(/(【任务结果·m-[a-z0-9]+】)[ \t]+/gi,'$1')
+    .replace(/([^\n])(?=【任务结果·m-[a-z0-9]+】)/gi,'$1\n')
+    // Split only after an acknowledgement in the same line. Never detach
+    // a quota example, negation or an unrelated receipt from its label.
+    .replace(/^(生成中[｜|丨][^\n]*?)(?=你已达到每周视频生成数量上限|额度不足[｜|丨])/gm,'$1\n');
   for (const part of text.split(/\r?\n/)) {
     const line = norm(part).replace(/^(?:Muse|助手)\s*[:：]\s*/i,'');
     if (!line || /【(?:最高指令|提交正文)|^(?:回执规则|固定格式|状态只选一项|提交规则)/.test(line)) continue;
@@ -834,18 +841,22 @@ function readVideoFeedback(raw, endMarker) {
     if (parsed || line.includes('【任务结果')) {
       if (parsed && (!parsed[1] || (id && parsed[1] === id)) && !parsed[3].includes('【任务结果')) {
         receipt = {status:parsed[2].replace(/^视频/,''),reason:parsed[3].slice(0,100)};
+        if (receipt.status==='额度不足') quotaReceipt=receipt;
       }
       continue; // Never reinterpret another turn's receipt as a plain error.
     }
 
     plain.push(line);
   }
+  // Within this turn a later activity indicator cannot retract a quota error.
+  if (quotaReceipt) receipt=quotaReceipt;
   const status = receipt?.status || '';
   const reason = receipt?.reason || '';
   const sentences = plain.join('\n').split(/[\n。！？!?；;]/).map(norm).filter(Boolean);
   const low = (s) => VIDEO_QUOTA_RE.test(s) && !QUOTA_NEGATED.test(s);
   // A service quota banner can arrive after a "generating" acknowledgement.
-  const quotaLine = sentences.find(low);
+  const quotaLine = sentences.find(low) ||
+    sentences.find(s=>/你已达到每周视频生成数量上限|过去7天视频生成额度已达上限/.test(s.replace(/\s+/g,'')) && !QUOTA_NEGATED.test(s));
   const quota = status === '额度不足' || !!quotaLine || (status === '生成失败' && low(reason));
   const failedLine = sentences.slice().reverse().find(s => VIDEO_ERROR_RE.test(s) && !/并非生成失败|不是生成失败|未发生生成失败/.test(s));
   const explicitFailure = status === '生成失败' && !quota;
@@ -861,8 +872,8 @@ function readVideoFeedback(raw, endMarker) {
   }
   const after = plain.join(' ');
   return {after,quota,failure,explicitFailure,message,
-    started:status === '生成中' || VIDEO_STARTED_RE.test(after),
-    finished:status === '已完成' || VIDEO_FINAL_RE.test(after),
+    started:!quota && (status === '生成中' || VIDEO_STARTED_RE.test(after)),
+    finished:!quota && (status === '已完成' || VIDEO_FINAL_RE.test(after)),
     limited:MODEL_LIMIT_RE.test(after) || MODEL_LIMIT_RE.test(reason)};
 }
 
@@ -929,7 +940,7 @@ const NON_RESULT_UI = [
   '[data-hatch-composer-chrome]','[data-hatch-attachment]','[data-attachment-id]',
 ].join(',');
 const REPLY = '[data-message-role="assistant"],[data-message-author-role="assistant"],[data-author="assistant"],[data-role="assistant"],.hatch-chat-groupable-bubble';
-const OVERLAY = 'dialog,[role="dialog"],[aria-modal="true"],[data-testid*="media-viewer"],[data-testid*="video-viewer"]';
+const OVERLAY = 'dialog,[role="dialog"],[aria-modal="true"],[data-testid*="media-viewer"],[data-testid*="video-viewer"],[data-testid*="lightbox" i],[data-hatch-media-viewer]';
 
 // New profiles may receive an unrelated scheduled-task tutorial immediately
 // after Send. Exclude its text, suggested questions and demo media together.
@@ -954,7 +965,7 @@ function guideFor(el) {
 
 function videoCards() {
   const cards = new Set();
-  for (const el of document.querySelectorAll(`${CARD_SELECTOR},video,[data-video-url],[data-video-src],[data-play-url],a[href],${MEDIA_SELECTOR}`)) {
+  for (const el of document.querySelectorAll(`${CARD_SELECTOR},video,[data-video-url],[data-video-src],[data-play-url],[data-playback-url],[data-stream-url],a[href],${MEDIA_SELECTOR}`)) {
     if (el.closest(`${IGNORE_MEDIA},${USER_TURN},${NON_RESULT_UI},${OVERLAY}`) || guideFor(el)) continue;
     if (el.matches('a') && !VIDEO_SRC_NAME_RE.test(el.getAttribute('href') || '')) continue;
     const wrapper = el.closest(CARD_SELECTOR);
@@ -965,7 +976,9 @@ function videoCards() {
     const card = wrapper || media || el;
     if (!wrapper && !card.matches('video,[data-video-url],[data-video-src],[data-play-url],a[href]') &&
         !card.querySelector('video,[data-video-url],[data-video-src],[data-play-url],a[href*=".mp4"]') &&
-        !VIDEO_SRC_NAME_RE.test([card.getAttribute('data-hatch-thread-media'),card.getAttribute('aria-label')].join(' '))) continue;
+        !VIDEO_SRC_NAME_RE.test([card.getAttribute('data-hatch-thread-media'),card.getAttribute('aria-label')].join(' ')) &&
+        !/["'](?:mimeType|type|kind)["']\s*:\s*["']video(?:\/|["'])/i.test(media?.getAttribute('data-hatch-thread-media')||'') &&
+        !card.matches('[data-playback-url],[data-stream-url]') && !isVideoFileTile(card)) continue;
     if (card.matches('video[loop]') && !media && !wrapper) continue;
     if (card.closest('[data-testid*="user-message"],[data-message-role="user"]')) continue;
     cards.add(card);
@@ -1010,7 +1023,7 @@ function videoTurn(endMarker) {
       break;
     }
   }
-  const prompt = start.parentElement.closest('.hatch-chat-groupable-bubble,' + USER_TURN);
+  const prompt = start.parentElement.closest(USER_TURN) || start.parentElement.closest('.hatch-chat-groupable-bubble');
   const thread = start.parentElement.closest('[role="log"],[data-hatch-thread],[data-testid="hatch-thread"]');
   const cards = videoCards().filter((card) => (!thread || thread.contains(card)) &&
     follows(start, card) && !prompt?.contains(card) &&
@@ -1050,7 +1063,10 @@ function previousMessagePage() {
 function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
   const skip = [IGNORE_MEDIA, NON_RESULT_UI, OVERLAY, USER_TURN,
     'footer','[hidden]','[aria-hidden="true"]','[role="menu"]','[role="listbox"]',
-    '[data-testid*="sidebar" i]','[class*="sidebar" i]','[data-testid*="history-list" i]'].join(',');
+    '[data-testid*="history-list" i]'].join(',');
+  // Muse can wrap the entire conversation in a sidebar-layout container.
+  // A sidebar shared with this exact prompt is not a separate history panel.
+  const sidebar = '[data-testid*="sidebar" i],[class*="sidebar" i]';
   const lines = [];
   let last = null, used = 0, guide = false;
   const suffix = start.nodeValue.split(endMarker).slice(1).pop() || '';
@@ -1069,6 +1085,8 @@ function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
       continue;
     }
     if (!text.trim() || el.closest(skip)) continue;
+    const panel=el.closest(sidebar);
+    if (panel && !panel.contains(start)) continue;
     const style = getComputedStyle(el);
     if (style.visibility !== 'visible') continue;
     if (!el.getClientRects().length) {
@@ -1083,10 +1101,18 @@ function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
     const bubble = el.closest(REPLY);
     // A whole assistant bubble can be clickable. Read its text, not controls
     // embedded inside it, retry suggestions, unrelated buttons or sidebars.
+    // Some quota alerts are clickable cards. Ignore the nested upgrade
+    // button, but retain the service's own message and short receipt.
+    const serviceCard = button?.matches('[role="button"]:not(button)') &&
+      !button.closest('[role="menuitem"]') && (() => {
+        const label=norm(button.innerText || '');
+        return /你已达到每周视频生成数量上限/.test(label.replace(/\s+/g,'')) ||
+          (VIDEO_RECEIPT.test(label) && /额度不足\s*[｜|丨]/.test(label));
+      })();
     const receiptWrapper = button && bubble && (button.contains(bubble) ||
       (button.matches('[role="button"]:not(button)') &&
        norm(button.innerText) === norm(bubble.innerText) && VIDEO_RECEIPT.test(norm(button.innerText))));
-    if (button && !receiptWrapper) {
+    if (button && !receiptWrapper && !serviceCard) {
       if (text.trim().length <= 36 && delivery.test(text)) lines.push(text.match(delivery)[0]);
       continue;
     }
@@ -1096,7 +1122,7 @@ function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
       if (head.trim()) lines.push(head);
       break;
     }
-    const block = el.closest('p,li,[role="alert"]') || bubble || el.closest('div') || el;
+    const block = el.closest('p,li,[role="alert"]') || bubble || (serviceCard && button) || el.closest('div') || el;
     const newReceipt = text.trimStart().startsWith('【任务结果') ||
       (VIDEO_RECEIPT.test(norm(text)) && !/【任务结果·[^】]*】\s*$/.test(lines.at(-1) || ''));
     if (last===block && lines.length && !newReceipt) lines[lines.length-1]+=text;
@@ -1123,8 +1149,25 @@ function bytesToBase64(bytes) {
 
 // Resolve from the card itself as well as nested players. A thumbnail or
 // expired URL must not prevent trying a later source on the same card.
+function isVideoFileTile(el) {
+  if (!el || !el.matches(CARD_SELECTOR+','+MEDIA_SELECTOR)) return false;
+  return /\.(?:mp4|mov|webm)(?:$|[\s"'?&#，。)])/i.test([
+    el.getAttribute('aria-label'),el.getAttribute('data-hatch-thread-media'),
+    el.getAttribute('title'),el.innerText?.slice(0,240)
+  ].join(' '));
+}
+
+function resultTile(card) {
+  if (!card.matches(CARD_SELECTOR)) return card;
+  const parent = card.parentElement?.closest(MEDIA_SELECTOR);
+  if (!parent || parent.querySelectorAll(CARD_SELECTOR).length!==1 ||
+      parent.querySelector(USER_TURN+','+MEDIA_SELECTOR) || parent.querySelectorAll('video').length>1) return card;
+  return parent;
+}
+
 function cardMediaUrls(card) {
   if (!card) return [];
+  const tile = resultTile(card);
   const urls = new Set();
   function add(value) {
     if (typeof value !== 'string') return;
@@ -1147,31 +1190,30 @@ function cardMediaUrls(card) {
     } else if (Array.isArray(value)) {
       value.slice(0, 10).forEach((v) => mediaData(v, depth + 1));
     } else if (typeof value === 'object') {
-      for (const key of ['videoUrl','video_url','downloadUrl','download_url','url_hd','playUrl','play_url','mediaUrl','media_url','originalUrl','fileUrl','src','url','video','media','sources','files']) {
+      for (const key of ['videoUrl','video_url','downloadUrl','download_url','url_hd','hd_src','sd_src','playbackUrl','playback_url','playable_url','playableUrl','streamUrl','stream_url','file_url','original_url','playUrl','play_url','mediaUrl','media_url','originalUrl','fileUrl','src','url','video','media','sources','files']) {
         if (value[key]) mediaData(value[key], depth + 1);
       }
     }
   }
-  const all = (selector) => [...(card.matches(selector) ? [card] : []), ...card.querySelectorAll(selector)]
+  const all = (selector) => [...(tile.matches(selector) ? [tile] : []), ...tile.querySelectorAll(selector)]
     .filter((el) => !el.closest(NON_RESULT_UI) && !el.closest(USER_TURN));
   for (const player of all('video')) {
     add(player.currentSrc);
     add(player.getAttribute('src'));
   }
   for (const source of all('source[src]:not(picture source)')) add(source.getAttribute('src'));
-  for (const el of all('[data-video-url],[data-media-url],[data-src],[data-url],[data-hatch-thread-media],[data-download-url],[data-file-url],[data-play-url],[data-video-src]')) {
-    for (const key of ['data-video-url','data-download-url','data-media-url','data-src','data-url','data-file-url','data-play-url','data-video-src']) add(el.getAttribute(key));
+  for (const el of all('[data-video-url],[data-media-url],[data-src],[data-url],[data-hatch-thread-media],[data-download-url],[data-file-url],[data-play-url],[data-video-src],[data-playback-url],[data-stream-url],[data-original-url]')) {
+    for (const key of ['data-video-url','data-download-url','data-media-url','data-src','data-url','data-file-url','data-play-url','data-video-src','data-playback-url','data-stream-url','data-original-url']) add(el.getAttribute(key));
     mediaData(el.getAttribute('data-hatch-thread-media'));
   }
-  // Some layouts put the JSON metadata on the surrounding media tile.
-  const parent = card.parentElement?.closest(MEDIA_SELECTOR);
-  if (parent && parent.querySelectorAll(CARD_SELECTOR).length === 1 && card.matches(CARD_SELECTOR)) {
-    mediaData(parent.getAttribute('data-hatch-thread-media'));
-    for (const name of ['data-video-url','data-download-url','data-media-url','data-play-url','data-video-src']) add(parent.getAttribute(name));
-  }
+  const anchor=tile.parentElement?.closest('a[href]');
+  if (anchor && anchor.querySelectorAll(CARD_SELECTOR+','+MEDIA_SELECTOR).length===1 &&
+      (anchor.hasAttribute('download') || VIDEO_SRC_NAME_RE.test(anchor.href) ||
+       (isVideoFileTile(tile) && /^https:/.test(anchor.href) && anchor.href!==location.href))) add(anchor.href);
   for (const link of all('a[href]')) {
     const href = link.getAttribute('href');
-    if (link.hasAttribute('download') || /^(blob:|muse-media:)|\.(mp4|webm|mov)(?:[?#]|$)|\/(?:video|download|media)(?:\/|\?)/i.test(href)) add(href);
+    if ((isVideoFileTile(tile) && tile.querySelectorAll('a[href]').length===1 &&
+        /^https:/.test(link.href) && href && !href.startsWith('#')) || link.hasAttribute('download') || /^(blob:|muse-media:)|\.(mp4|webm|mov)(?:[?#]|$)|\/(?:video|download|media)(?:\/|\?)/i.test(href)) add(href);
   }
   return [...urls];
 }
@@ -1295,7 +1337,7 @@ async function commitMedia(result, card, index, token, inbox) {
 
 async function closeVideoViewer(player, token) {
   if (!player?.isConnected || token !== state.token) return;
-  const dialog = player.closest('dialog,[role="dialog"],[aria-modal="true"]');
+  const dialog = player.closest(OVERLAY) || player;
   const close = dialog && [...dialog.querySelectorAll('button')].find((el) =>
     /^(?:关闭|关闭预览|Close|Close preview)$/i.test(el.getAttribute('aria-label') || '') && isVisible(el));
   if (close) clickEl(close);
@@ -1443,7 +1485,7 @@ function waitForMediaChange(ms = 1200, inbox = null) {
           n.querySelector('video,source,[data-hatch-video-wrapper],[data-hatch-thread-media],[data-video-url]'))))) finish();
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ['src','href','data-hatch-thread-media','data-video-url','data-src','data-media-url','data-download-url','data-video-src','data-file-url','data-play-url'] });
+      attributeFilter: ['src','href','data-hatch-thread-media','data-video-url','data-src','data-media-url','data-download-url','data-video-src','data-file-url','data-play-url','data-playback-url','data-stream-url'] });
     document.addEventListener('loadedmetadata', finish, true);
     timer = setTimeout(finish, ms);
     if (inbox) {
@@ -1501,22 +1543,96 @@ function makeInbox(payload) {
   };
 }
 
-function previewTrigger(card) {
-  const controls = [...card.querySelectorAll('button,[role="button"],[data-testid]')];
-  const preview = controls.find((el) => {
-    const label = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid'), el.getAttribute('data-pel-click'), el.textContent].join(' ');
-    return /播放|预览|查看视频|打开视频|\b(play|preview|view video|open video)\b/i.test(label) &&
-      !/下载|删除|重试|生成|移除|download|delete|retry|remove|generate/i.test(label) && isVisible(el) && isEnabled(el);
-  });
-  if (preview) return preview;
-  if (card.matches(CARD_SELECTOR) && !card.closest('a,button[download]') &&
-      !card.matches('[aria-busy="true"]') && !/正在生成|生成中|排队中|generating|processing/i.test(card.innerText || '') &&
-      !/删除|重新生成|重试|delete|retry|regenerate/i.test(card.getAttribute('aria-label') || '')) return card;
-  return null;
+function previewTrigger(card,attempt=0) {
+  const tile = resultTile(card);
+  const unsafe = /下载|删除|重试|重新生成|重做|移除|取消|复制|分享|举报|编辑|更多|download|delete|retry|remove|(?:re)?generate(?![a-z])|cancel|share|report|copy|edit|menu|more/i;
+  const named = /播放|预览|查看视频|打开视频|(?:^|[\W_])(play|preview|view video|open video)(?:[\W_]|$)/i;
+  const controls = 'button,[role="button"],[data-testid],[data-pel-click]';
+  const fileCard = isVideoFileTile(tile);
+  const actionLabel = el => {
+    const value=label(el);
+    // A title such as "generated-video.mp4" describes the file, not an
+    // action. Do not mistake the filename for a regenerate/delete control.
+    if (!fileCard) return value;
+    return value.replace(/[^\s"'<>]*\.(?:mp4|webm|mov)(?=$|[\s0-9?#，。'"<>])/gi,' ');
+  };
+  const items = [];
+  const label = el=>['aria-label','title','data-testid','data-pel-click'].map(k=>el.getAttribute(k)).concat(el.textContent?.slice(0,90)).join(' ');
+  function offer(el) {
+    if (!el || !tile.contains(el) || !isVisible(el) || !isEnabled(el) || items.includes(el) ||
+        el.closest('a,[download],[aria-busy="true"],[aria-haspopup="menu"],input,'+NON_RESULT_UI+','+USER_TURN) ||
+        el.closest('form') && !el.closest('button[type=button],[role=button]:not(button)')) return;
+    const button=el.closest('button,[role="button"]');
+    if (button && (unsafe.test(actionLabel(button)) || !isEnabled(button) ||
+        (!named.test(label(button)) && !button.matches(CARD_SELECTOR+','+MEDIA_SELECTOR) &&
+          !button.querySelector('img,video,canvas,picture,'+CARD_SELECTOR+','+MEDIA_SELECTOR) &&
+          !(fileCard && /\.(mp4|webm|mov)/i.test(label(button)))))) return;
+    if (!unsafe.test(actionLabel(el))) items.push(el);
+  }
+  if (tile.matches(controls) && named.test(label(tile))) offer(tile);
+  for (const el of tile.querySelectorAll(controls)) if (named.test(label(el))) offer(el);
+  if (card.matches(CARD_SELECTOR+','+MEDIA_SELECTOR) &&
+      !/正在生成|生成中|排队中|generating|processing/i.test(card.innerText || '')) {
+    if (fileCard) {
+      for (const row of tile.querySelectorAll('div,span')) {
+        if (/\.(mp4|webm|mov)\b/i.test(row.innerText||'') && !row.querySelector('button,[role=button]')) offer(row);
+      }
+    }
+    const box=card.getBoundingClientRect();
+    const hit=document.elementFromPoint(box.left+box.width/2,box.top+box.height/2);
+    if (hit && hit!==card && card.contains(hit) && hit instanceof HTMLElement &&
+        !hit.closest('button,[role=button]') && !hit.matches('video')) offer(hit);
+    for (const child of tile.querySelectorAll('img,canvas,picture,video[poster]')) {
+      const b=child.getBoundingClientRect();
+      if (b.width>=48 && b.height>=32 && !child.matches('video[loop]')) offer(child);
+    }
+    offer(card);
+    if (tile!==card) offer(tile);
+  }
+  return items[attempt%items.length] || null;
 }
 
+// Only viewer surfaces, never a page-wide fallback for arbitrary <video>s.
+// The caller also snapshots existing surfaces immediately before the click.
 function overlayPlayers() {
-  return [...document.querySelectorAll('video')].filter(v => v.closest(OVERLAY) && !v.closest(NON_RESULT_UI));
+  const roots = new Set();
+  for (const el of document.querySelectorAll('video,a[download][href],[data-download-url],[data-video-url]')) {
+    if (el.closest(NON_RESULT_UI+','+USER_TURN+','+IGNORE_MEDIA) || guideFor(el)) continue;
+    let root = el.closest(OVERLAY);
+    if (!root && el.matches('video') && !el.closest(REPLY+','+CARD_SELECTOR+','+MEDIA_SELECTOR)) {
+      for (let p=el; p && p!==document.body; p=p.parentElement) {
+        if (getComputedStyle(p).position!=='fixed') continue;
+        const b=p.getBoundingClientRect();
+        if (b.width>=innerWidth*.55 && b.height>=innerHeight*.50 && !p.querySelector(USER_TURN+','+REPLY)) root=p;
+        break;
+      }
+    }
+    if (!root || root.querySelectorAll('video').length>1 || root.querySelector(USER_TURN)) continue;
+    if (isVisible(root) || isVisible(el)) roots.add(root);
+  }
+  return [...roots];
+}
+
+// A trusted save click in a single preview also arms a separate manual
+// fallback. Leave the site's own action intact; never download from a timer.
+document.addEventListener('click',event=>{
+  if (!event.isTrusted || event.button!==0 || location.origin!=='https://muse.ai') return;
+  const el=event.target.closest?.('button,a,[role="button"],[role="menuitem"]');
+  if (!el || !isVisible(el)) return;
+  const save=/^(?:保存|下载|另存为|保存视频|下载视频|保存到设备|save|download|save video|download video|save as|ダウンロード|保存する)(?:…|\.{3})?$/i;
+  if (![el.getAttribute('aria-label'),el.title,el.innerText].some(v=>save.test(norm(v)))) return;
+  const parent=el.closest(OVERLAY+','+CARD_SELECTOR+','+MEDIA_SELECTOR);
+  const roots=parent?[parent]:overlayPlayers();
+  if (roots.length!==1) return;
+  const videos=[...roots[0].querySelectorAll('video')].filter(isVisible);
+  if (videos.length>1) return;
+  const source=videos[0]?.currentSrc || videos[0]?.src || cardMediaUrls(roots[0])[0];
+  if (source) ipcRenderer.send('download:intent',source);
+},true);
+
+function newViewer(before) {
+  const opened=overlayPlayers().filter(root=>!before.has(root));
+  return opened.length===1 ? opened[0] : null;
 }
 
 // Only associate a newly opened player with the card we actually clicked.
@@ -1525,8 +1641,7 @@ function activePreview(inbox, pending, token) {
   const preview = inbox.preview;
   if (!preview) return null;
   if (!preview.viewer) {
-    preview.viewer = overlayPlayers().find(v => !preview.before.has(v) ||
-      preview.before.get(v) !== cardMediaUrls(v).join('\n'));
+    preview.viewer = newViewer(preview.before);
   }
   if (!pending.includes(preview.card) || Date.now() >= preview.until ||
       (preview.viewer && !preview.viewer.isConnected)) {
@@ -1571,7 +1686,7 @@ async function collectReadyCards(cards, inbox, token) {
     const last=inbox.previewed.get(card);
     if (!last || now-last.scroll >= 10000) {
       try { card.scrollIntoView({block:'nearest',inline:'nearest'}); } catch {}
-      inbox.previewed.set(card,{scroll:now,click:last?.click || 0});
+      inbox.previewed.set(card,{...last,scroll:now,click:last?.click || 0});
     }
     const direct=cardMediaUrls(card);
     const viewer=preview?.card===card ? preview.viewer : null;
@@ -1579,14 +1694,18 @@ async function collectReadyCards(cards, inbox, token) {
     if (viewer) for (const src of cardMediaUrls(viewer)) candidates.push({card,src,viewer});
     const needsPreview = !direct.length || direct.every(url=>{
       const t=inbox.probes.get(url);
-      return (t && !t.bytes && now-t.started>=2500) || !!inbox.attempts.get(url)?.n;
+      return (t && !t.bytes && now-t.started>=2500) || inbox.attempts.has(url);
     });
     if (!toPreview && !preview && needsPreview && (!last?.click || now-last.click>=7000)) {
-      const control=previewTrigger(card);
+      const control=previewTrigger(card,last?.attempt || 0);
       if (control) toPreview={control,card};
     }
   }
   for (const [src,task] of inbox.probes) {
+    if (!task.viewer && !task.card.isConnected) {
+      const same=candidates.filter(c=>c.src===src && !c.viewer);
+      if (same.length===1) task.card=same[0].card;
+    }
     const exists=candidates.some(c=>c.src===src && c.card===task.card && c.viewer===task.viewer);
     if (!exists || inbox.used.has(task.card)) {
       task.controller.abort();
@@ -1627,15 +1746,34 @@ async function collectReadyCards(cards, inbox, token) {
   if (toPreview && !inbox.used.has(toPreview.card) && toPreview.card.isConnected &&
       !overlayPlayers().some(isVisible) && videoTurn(inbox.endMarker)?.cards.includes(toPreview.card)) {
     const {card,control}=toPreview;
-    const before=new Map(overlayPlayers().map(v=>[v,cardMediaUrls(v).join('\n')]));
-    inbox.preview={before,card,viewer:null,until:Date.now()+5000};
-    inbox.previewed.get(card).click=Date.now();
+    const before=new Set(overlayPlayers());
+    inbox.preview={before,card,viewer:null,until:Date.now()+5200};
+    const progress=inbox.previewed.get(card);
+    progress.click=Date.now();
+    progress.attempt=(progress.attempt||0)+1;
+    inbox.clicks=(inbox.clicks||0)+1;
     clickEl(control);
-    inbox.preview.viewer=overlayPlayers().find(v=>!before.has(v) || before.get(v)!==cardMediaUrls(v).join('\n'));
+    inbox.preview.viewer=newViewer(before);
   }
   if (inbox.preview?.viewer && !preview) {
     const {viewer,card}=inbox.preview;
     for (const src of cardMediaUrls(viewer)) candidates.push({card,src,viewer});
+  }
+  if (pending.length) {
+    const card=pending[0], tile=resultTile(card);
+    const flags = [
+      [isVideoFileTile(tile),'文件'],[card.matches(CARD_SELECTOR),'包装'],[tile.matches(MEDIA_SELECTOR),'媒体'],
+      [tile.closest('a'),'链接'],[tile.closest('button,[role=button]'),'按钮'],[tile.closest('form'),'表单'],
+      [isVisible(tile),'可见'],[tile.closest('[aria-busy=true]'),'占位'],[toPreview,'可预览'],
+      [tile.closest('[aria-haspopup=menu]'),'菜单'],[tile.closest('[download]'),'下载'],
+      [tile.querySelector('video'),'内嵌'],[inbox.preview?.viewer,'预览层']
+    ].filter(([yes])=>yes).map(([,name])=>name);
+    const kinds = Array.from(document.querySelectorAll('video')).slice(-5).map(v=>
+      [v.closest(OVERLAY)?'弹窗':v.closest(REPLY)?'会话':v.closest(NON_RESULT_UI)?'非结果':'独立',
+        isVisible(v)?'可见':'隐藏',v.currentSrc||v.src?'有源':'无源'].join(''));
+    const attrs=tile.getAttributeNames().filter(n=>/^(?:data-(?:hatch|video|test|media)|aria-|role)/.test(n)).slice(0,5);
+    inbox.mediaInfo='来源 '+candidates.length+'，预览 '+(inbox.clicks||0)+' 次，'+flags.join('/')+
+      '；播放器 '+(kinds.join('/')||'无')+'；'+attrs.join(',');
   }
   // New sources beat retries. A changing URL invalidates its predecessor
   // immediately and the newly available file does not wait for the old timeout.
@@ -1664,6 +1802,7 @@ function describeMedia(inbox, age, cards) {
   if (!cards.length) return ['waiting_media',`视频卡片正在刷新，继续查收（${wait}）`];
   if (inbox.retry) return ['waiting_media',`${inbox.retry}，正在自动重试（${wait}）`];
   if (inbox.lastReason) return ['waiting_media',`已跳过${inbox.lastReason}，等待本任务成片（${wait}）`];
+  if (age>=20000) return ['waiting_media','仍在查收，可在原视频预览中右键另存（'+wait+'）'];
   return ['waiting_media',`卡片已出现，等待可用的视频地址（${wait}）`];
 }
 
@@ -1712,7 +1851,7 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
       if (retrieveOnly) {
         turn.start.parentElement.scrollIntoView({block:'center'});
         send('guest:video-progress', {jobId,stage:'located',text:'已定位原任务，正在查收其回复',
-          detail: `当前结果卡片 ${turn.cards.length} 个${turn.hasNextTurn ? '，已隔离后续消息' : ''}`});
+          detail: `当前结果卡片 ${turn.cards.length} 个${turn.hasNextTurn ? '，已隔离后续消息' : ''}，回复 ${turn.after?.length || 0} 字`});
       }
     }
     const cards = (turn?.cards || []).filter((card) => !baseline.nodes.has(card));
@@ -1735,14 +1874,14 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
     const kind = quota ? 'quota' : failure ? 'generation' : '';
     // A stable, explicit refusal overrides an earlier 'generating' acknowledgement
     // and even a stale stop button. Always let validated media win first.
-    const terminal = kind === 'generation' && feedback.explicitFailure;
+    const terminal = quota || (kind === 'generation' && feedback.explicitFailure);
     const probing=!!inbox.probes?.size;
     const moving=probing && [...inbox.probes.values()].some(t=>t.phase==='checking_media' || (t.bytes && now-t.lastByte<20000));
     if (kind && (!busy || terminal)) {
       const signal = terminal ? feedback.message : kind;
       if (signal !== errorSignal) errorSince = now;
       errorSignal = signal;
-      const grace = terminal ? (busy ? 3500 : 1500) : quota ? 15000 : 30000;
+      const grace = terminal ? (busy ? 3500 : 1500) : 30000;
       const checkingVideo = terminal && (moving || (probing && now-errorSince < 8000));
       if (now - errorSince >= grace && !checkingVideo) {
         if (inbox.indices.size) break;
@@ -1797,7 +1936,7 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
       text = `已保存 ${inbox.indices.size}/${expected} 个视频，继续等候其余结果`;
     } else if (terminal && !moving) {
       stage = 'verifying';
-      text = 'Muse 已返回生成失败，正在核对本次回执';
+      text = quota ? 'Muse 已提示额度不足，正在核对本次回执' : 'Muse 已返回生成失败，正在核对本次回执';
     } else if (firstCardAt) {
       [stage,text]=describeMedia(inbox,now-firstCardAt,cards);
     } else if (kind) {
@@ -1818,14 +1957,14 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
       lastText = text;
       lastStage = stage;
       lastNotice = now;
-      const detail = firstCardAt ? `卡片出现 ${Math.round((now-firstCardAt)/1000)} 秒，读取失败 ${inbox.retries||0} 次` :
+      const detail = firstCardAt ? `卡片出现 ${Math.round((now-firstCardAt)/1000)} 秒，读取失败 ${inbox.retries||0} 次，${inbox.mediaInfo||'等待卡片'}` :
         `已等待 ${Math.round((now-started)/1000)} 秒`;
       send('guest:video-progress', {jobId, stage, text, detail});
     }
     await waitForMediaChange(firstCardAt ? 650 : 1200,inbox);
   }
   const partial = inbox.indices.size < expected;
-  const message = partial ? (inbox.lastReason ? `已跳过${inbox.lastReason}，尚未收到全部成片` : '尚未收到全部成片') :
+  const message = partial ? (inbox.lastReason ? `已跳过${inbox.lastReason}，尚未收到全部成片` : firstCardAt ? '卡片尚无可校验片源，可在原视频上右键另存' : '尚未收到全部成片') :
     inbox.modelLimited ? '该账号模型最长支持 10 秒，请核对实际时长' : '';
   return {outputs:inbox.outputs, requestedCount:expected, partial, pendingDownload:partial, message, modelLimited:inbox.modelLimited};
 }

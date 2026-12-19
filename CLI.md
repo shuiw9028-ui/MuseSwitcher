@@ -1,4 +1,31 @@
-# MuseSwitcher 1.2.6 · 本地 Agent 接口
+# MuseSwitcher 1.2.8 · 本地 Agent 接口
+
+### 手动标记视频额度
+
+`accounts list` 返回手动标记 manualQuotaBlocked、自动暂停截止时间 quotaBlockedUntil 和综合暂停状态 quotaBlocked。手动标记持续到主动解除，只影响新任务，不中断生成或阻止原任务取回。解除只清除手动标记。
+
+```powershell
+.\muse.exe accounts list
+.\muse.exe accounts mark-quota <账号ID或邮箱> --yes
+.\muse.exe accounts clear-quota <账号ID或邮箱> --yes
+```
+
+### 生成记录文件
+
+每次提交归入当前记录文件。文件是逻辑分组，不改变磁盘路径、任务号、排队或取回。未指定筛选时 jobs list 仍返回所有文件的任务。
+
+```powershell
+$m = '.\muse.exe'
+& $m history files
+& $m history create --name "第一场"
+& $m history rename --collection default --name "旧记录"
+& $m history select --collection default
+& $m jobs list --collection default
+& $m history move j0046 --collection default
+# 空文件且至少保留一个文件时可删除：history remove --collection 文件ID --yes
+```
+
+history move 移动指定任务所在的整组记录。history files 返回 activeId、files[].id / name / groups。jobs show 与 jobs list 返回 historyId。
 
 ### 资产库
 
