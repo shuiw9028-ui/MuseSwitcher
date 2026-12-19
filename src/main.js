@@ -620,7 +620,7 @@ function registerIpc() {
     if (payload.params?.count !== 1 || !Array.isArray(variants) || variants.length < 1 || variants.length > 4 ||
         variants.some(v => !v || !/^m-[a-z0-9]+$/i.test(v.marker) || typeof v.promptFinal !== 'string' ||
           v.promptFinal.length > 60000 || !v.promptFinal.endsWith(`【最高指令结束·${v.marker}】`))) {
-      return {ok:false,error:'并发任务参数无效，请重新选择'};
+      return {ok:false,error:'生成任务参数无效，请重新选择'};
     }
     const pool = store.list();
     const duration = Number(payload.params.duration) || 30;
@@ -629,7 +629,7 @@ function registerIpc() {
     const eligible = pool.settings.autoLogin === false
       ? (await Promise.all(candidates.map(a => hasMuseSession(a.id)))).filter(Boolean).length
       : candidates.length;
-    if (variants.length > eligible) return {ok:false,error:'可用账号数已变化，请调整并发数'};
+    if (variants.length > eligible) return {ok:false,error:'可用账号数已变化，请调整本次生成条数'};
     if (payload.requestId && (typeof payload.requestId !== 'string' || !/^[\w.:-]{1,96}$/.test(payload.requestId) ||
         !/^[a-f0-9]{64}$/.test(payload.requestHash) || jobStore.data.jobs.some(j=>j.requestId===payload.requestId))) {
       return {ok:false,error:'请求编号冲突，请查询已有任务'};
@@ -660,11 +660,18 @@ function registerIpc() {
     return { ok: true, ...result, jobs: jobStore.list() };
   });
 
-  ipcMain.handle('jobs:update', async (_event, payload = {}) => {
+  ipcMain.handle('jobs:update', async (event, payload = {}) => {
     const id = String(payload.id || '');
     const existing = jobStore.get(id);
     if (!existing) return { ok: false, error: '任务不存在' };
+    if (payload.autoRetry) {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+          store.getSettings().autoMode !== true) return {ok:false};
+      const job = jobStore.reserveAutoRetry(id, payload.autoRetry);
+      return {ok:!!job, job};
+    }
     const patch = {};
+    if (payload.automatic === true) patch.autoRetrieveUsed = true;
     if (payload.stage !== undefined) patch.stage = String(payload.stage || '').slice(0, 40);
     if (payload.message !== undefined) patch.message = String(payload.message || '').slice(0, 500);
     if (payload.accountId) patch.accountId = String(payload.accountId);
@@ -729,6 +736,9 @@ function registerIpc() {
     jobStore.update(id, {
       status,
       retrieving: false,
+      retrySkipped: payload.retrySkipped === true && !!existing.autoRetryOf,
+      autoRetrieve: pending && payload.autoRetrieve === true && store.getSettings().autoMode === true &&
+        !existing.retrieving && !existing.autoRetrieveUsed && !existing.turnIsolated && !!existing.marker && !!existing.accountId,
       stage: isQuota ? 'quota' : unconfirmed ? 'unconfirmed' : status === 'succeeded' ? 'done' : (status === 'failed' ? 'error' : status),
       message,
       finishedAt: existing.retrieving && existing.finishedAt ? existing.finishedAt : Date.now(),

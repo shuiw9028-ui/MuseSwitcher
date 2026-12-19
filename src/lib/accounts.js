@@ -25,6 +25,7 @@ function cleanSettings(input) {
   const src = input && typeof input === 'object' ? input : {};
   return {
     autoLogin: src.autoLogin !== false,
+    autoMode: src.autoMode === true,
     view: VIEWS.includes(src.view) ? src.view : '',
     concurrency: clampInt(src.concurrency, 1, 4, 2),
     guideMutedOn: cleanDateKey(src.guideMutedOn),
@@ -230,6 +231,8 @@ class AccountStore {
   }
 
   updateSettings(patch = {}) {
+    const previous = this.getSettings();
+    if (typeof patch.autoMode === 'boolean') this.data.settings.autoMode = patch.autoMode;
     if (typeof patch.autoLogin === 'boolean') this.data.settings.autoLogin = patch.autoLogin;
     if (VIEWS.includes(patch.view)) this.data.settings.view = patch.view;
     if (patch.concurrency !== undefined) {
@@ -238,7 +241,10 @@ class AccountStore {
     if (patch.guideMutedOn !== undefined) {
       this.data.settings.guideMutedOn = cleanDateKey(patch.guideMutedOn);
     }
-    this.save();
+    try { this.save(); } catch (error) {
+      this.data.settings = previous;
+      throw error;
+    }
     return this.getSettings();
   }
 

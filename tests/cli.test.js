@@ -154,6 +154,15 @@ test('CLI prompt exports UTF-8, quotes paths and only accepts selected file type
 });
 const packet=(args,obj)=>({cwd,args,input:JSON.stringify(obj)});
 const valid=(args,obj)=>parse(packet(args,obj));
+test('agent concurrency is read-only for flags, JSON and aliases',()=>{
+  assert.deepEqual(schema.commands['settings set'].options,['auto-login']);
+  assert.equal(schema.concurrencyPolicy.readOnly,true);
+  for(const args of [['settings','set','--concurrency','1'],['settings','set','--concurrency=4'],['generate','--concurrency','3']])
+    assert.throws(()=>valid(args),{code:'READ_ONLY_SETTING',exit:2});
+  assert.throws(()=>valid(['run'],{command:'settings set','auto-login':true,concurrency:2}),{code:'READ_ONLY_SETTING'});
+  assert.equal(valid(['settings','set','--auto-login','off']).o['auto-login'],false);
+});
+
 test('agent registry counts active sessions, removes a dropped connection and expires short calls',()=>{
   const {AgentRegistry,identify}=require('../src/lib/agent-registry');
   let now=500;
@@ -312,7 +321,7 @@ test('jobs result coalesces concurrent original-only retrieval; verified export,
   const {id}=jobs.create({params:{duration:4,count:1}});
   jobs.update(id,{status:'pending_download'});
   const calls=[];
-  const router=createRouter({jobs,dir,resolveGenerationFile:()=>file,call:async(cmd,p)=>{
+  const router=createRouter({jobs,dir,accounts:{getSettings:()=>({autoMode:true})},resolveGenerationFile:()=>file,call:async(cmd,p)=>{
     calls.push(cmd);
     assert.equal(p.id,id);
     assert.equal(cmd,'jobs retrieve');
@@ -350,7 +359,17 @@ test('jobs result never loops, retries or controls the desktop on missing media 
   const {jobs,dir}=sandbox(t);
   const {id}=jobs.create({});
   let n=0;
-  const router=createRouter({dir,jobs,call:async cmd=>{assert.equal(cmd,'jobs retrieve');n++;}});
+  let autoMode=false;
+  const router=createRouter({dir,jobs,accounts:{getSettings:()=>({autoMode})},
+    call:async (cmd,o)=>{assert.equal(cmd,'jobs retrieve');assert.equal(o.automatic,true);n++;}});
+  jobs.update(id,{status:'pending_download'});
+  await assert.rejects(router(packet(['jobs','result',id])),e=>e.code==='TASK_INCOMPLETE' && /自动模式已关闭/.test(e.message));
+  assert.equal(n,0);
+  autoMode=true;
+  jobs.update(id,{autoRetrieveUsed:true});
+  await assert.rejects(router(packet(['jobs','result',id])),e=>e.code==='TASK_INCOMPLETE');
+  assert.equal(n,0);
+  jobs.update(id,{autoRetrieveUsed:false});
   for(const status of ['pending_download','failed','canceled']){
     jobs.update(id,{status});
     await assert.rejects(router(packet(['jobs','result',id])),e=>e.code==='TASK_INCOMPLETE'&&e.data.jobs[0].status===status);

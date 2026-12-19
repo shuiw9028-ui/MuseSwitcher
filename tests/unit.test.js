@@ -185,6 +185,10 @@ test('account store encrypts at rest, updates duplicates and removes sessions by
     assert.equal(warning(),null);
     assert.equal(store.setActiveId(b.updated[0].id), true);
     assert.equal(store.getActiveId(), b.updated[0].id);
+    assert.equal(store.getSettings().autoMode, false);
+    assert.equal(store.updateSettings({autoMode:'true'}).autoMode,false);
+    assert.equal(store.updateSettings({autoMode:true}).autoMode,true);
+    assert.equal(store.updateSettings({autoMode:false}).autoMode,false);
     assert.equal(store.updateSettings({ autoLogin: false }).autoLogin, false);
     assert.equal(store.updateSettings({ autoLogin: true }).autoLogin, true);
     assert.equal(store.remove(b.updated[0].id), true);
@@ -362,6 +366,79 @@ test('old extraction errors and interrupted downloads are recoverable, not retry
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('auto retry requires exact account and marker; reservation is durable and cannot be repeated', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'muse-retry-'));
+  try {
+    const store=new JobStore({dataDir:dir});store.init();
+    const marker='m-111aaa', accountId='fixture';
+    const promptFinal=`【最高指令·${marker}】【提交正文开始·${marker}】original ${marker}【提交正文结束·${marker}】【最高指令结束·${marker}】`;
+    const {id}=store.create({marker,promptFinal,params:{count:1},requestId:'keep-this-id'});
+    const req={marker,accountId,message:'生成失败：视频工具完整性检查未通过，未产出视频。'};
+    store.update(id,{status:'running',accountId,stage:'verifying'});
+    assert.equal(store.reserveAutoRetry(id,req),null);
+    store.update(id,{traceStage:'sent',traceText:'sent'});
+    for(const patch of [{accountId:'different'},{marker:'m-other'},{message:'生成失败：视频模型安全检查拦截。'}])
+      assert.equal(store.reserveAutoRetry(id,{...req,...patch}),null);
+    store.update(id,{retrieving:true});
+    assert.equal(store.reserveAutoRetry(id,req),null);
+    store.update(id,{retrieving:false,outputs:[{index:1}]});
+    assert.equal(store.reserveAutoRetry(id,req),null);
+    store.update(id,{outputs:[]});
+    const retried=store.reserveAutoRetry(id,req);
+    assert.equal(retried.attempts,2);assert.equal(retried.requestId,'keep-this-id');
+    assert.notEqual(retried.marker,marker);assert.ok(retried.promptFinal.includes('original '+marker));
+    assert.equal(store.reserveAutoRetry(id,req),null);
+    const next=new JobStore({dataDir:dir});next.init();
+    assert.equal(next.get(id).autoRetryOf,marker);assert.equal(next.reserveAutoRetry(id,req),null);
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('an uncertain render never authorizes submission; explicit busy, quota and foreign replies remain distinct',()=>{
+  const source=fs.readFileSync(path.join(__dirname,'..','src','guest-preload.js'),'utf8');
+  const parse=Function('norm',source.slice(source.indexOf('const VIDEO_QUOTA_RE ='),source.indexOf('function agentStopButton()'))+';return readVideoFeedback;')(s=>s.replace(/\s+/g,' ').trim());
+  const read=t=>parse(t,'【最高指令结束·m-own】');
+  for(const reason of ['已提交，但结果无法确认。','视频模型连续两次返回结果无法确认','服务端返回500，结果无法确认']){
+    for(const intro of ['生成中｜已受理，等待出片\n','生成中｜已受理，等待出片','【任务结果·m-own】']){
+      const r=read(intro+'生成失败｜'+reason);
+      assert.ok(r.resultUnknown&&!r.retryable&&!r.quota&&!r.limited&&!r.explicitFailure&&!r.failure);
+      assert.match(r.message,/结果无法确认/);
+    }
+    assert.equal(read('【任务结果·m-other】生成失败｜'+reason).resultUnknown,false);
+    assert.equal(read('生成失败｜'+reason+'\n额度不足｜已达每周限额').quota,true);
+    assert.equal(read('生成失败｜'+reason+'\n已完成｜出片').resultUnknown,false);
+  }
+  for(const reason of ['视频生成繁忙，请稍后再试。','服务端返回500，服务繁忙']){
+    const r=read('生成中｜已受理\n生成失败｜'+reason);
+    assert.ok(r.explicitFailure&&!r.resultUnknown&&!r.retryable&&!r.quota&&!r.limited);
+  }
+});
+
+test('repair only an ambiguous final reply; preserve the last marker, trace, attempts and backup',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-receipts-'));
+  try {
+    const db=new JobStore({dataDir:dir});db.init();
+    const add=(reason,patch={})=>{
+      const j=db.create({marker:'m-12345678',params:{count:1,duration:4}});
+      db.update(j.id,{accountId:'fixture',attempts:2,status:'failed',stage:'error',error:'生成失败：'+reason,
+        traceStage:'failed',traceText:'生成失败：'+reason,...patch});return j.id;
+    };
+    const unknown=['已提交，但结果无法确认。','视频模型连续两次返回结果无法确认。','服务端返回500，结果无法确认。'].map(x=>add(x));
+    const keep=[add('服务端返回500，服务繁忙。'),add('视频生成繁忙，请稍后再试。'),
+      add('结果无法确认。',{quotaError:true}),add('结果无法确认。',{outputs:[{index:1}]}),add('结果无法确认。',{accountId:null})];
+    const original=fs.readFileSync(db.file);
+    db.init();db.init();
+    assert.ok(original.equals(fs.readFileSync(path.join(dir,'jobs.pre-1.2.13.json'))));
+    for(const id of unknown){
+      const j=db.get(id);
+      assert.deepEqual([j.status,j.stage,j.attempts,j.accountId,j.marker,j.autoRetrieve],
+        ['pending_download','unconfirmed',2,'fixture','m-12345678',false]);
+      assert.equal(j.trace.filter(t=>t.stage==='unconfirmed').length,1);
+      assert.equal(j.trace.filter(t=>t.stage==='failed').length,1);
+    }
+    for(const id of keep)assert.equal(db.get(id).status,'failed');
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
 test('legacy delivery stalls become unconfirmed, keep their account and never enter the generation queue', () => {
@@ -564,7 +641,8 @@ test('queued jobs can be canceled while keeping their records', () => {
       let now = 1000;
       const state = {token:1};
       const scope = {
-        state, Date: {now:()=>now}, norm:String, dbg:()=>{}, send:()=>{},
+        state, video:{autoMode:opts.auto===true,manualSend:!!opts.manualSend}, manualInProgress:()=>!!opts.typing,
+        composerTextarea:()=>null, Date: {now:()=>now}, norm:String, dbg:()=>{}, send:()=>{},
         waitForMediaChange: async ()=>{now+=1200; if (opts.cancel) state.token++; if(now>2300000)throw Error('hung');},
         agentStopButton:()=>!!opts.thinking,
         videoTurn:()=>({after,start:{parentElement:{scrollIntoView(){}}},cards:now>=opts.at?['result']:[]}),
@@ -578,13 +656,17 @@ test('queued jobs can be canceled while keeping their records', () => {
     const mixed='生成中｜已受理，完成后发送视频\n你已达到每周视频生成数量上限。\n额度不足｜过去7天视频生成额度已达上限';
     await assert.rejects(run(mixed,{thinking:true,recheck:true}),e=>e.kind==='quota' && e.extra.terminal);
     assert.equal((await run(mixed,{thinking:true,at:2200})).outputs[0],'result');
-    await assert.rejects(run('未确认送达'),e=>e.kind==='recheck');
+    await assert.rejects(run('未确认送达',{auto:true}),e=>e.kind==='recheck');
+    await assert.rejects(run('未确认送达'),e=>e.kind==='unconfirmed');
     await assert.rejects(run('未送达'),e=>e.kind==='delivery');
     assert.equal((await run('未确认送达',{at:14000})).outputs[0],'result');
     assert.equal((await run('未确认送达 已开始生成',{at:2000000})).outputs[0],'result');
+    await assert.rejects(run('请上传？',{manualSend:true}),e=>e.kind==='unconfirmed' && /归属/.test(e.message));
+    assert.equal((await run('请上传？',{typing:true,at:140000})).outputs[0],'result');
     const pending='仍在发送中 消息 Muse 空闲中';
     assert.equal((await run(pending,{at:66000})).outputs[0],'result');
-    await assert.rejects(run(pending),e=>e.kind==='recheck' && e.extra.deadline===901000);
+    await assert.rejects(run(pending),e=>e.kind==='unconfirmed');
+    await assert.rejects(run(pending,{auto:true}),e=>e.kind==='recheck' && e.extra.deadline===901000);
     await assert.rejects(run(pending,{recheck:true}),e=>e.kind==='unconfirmed');
     assert.equal((await run('已开始生成，完成后我会发给你。',{at:2100000})).outputs[0],'result');
     assert.equal((await run('Sending… started generating',{recheck:true,at:1805000})).outputs[0],'result');
@@ -595,6 +677,38 @@ test('queued jobs can be canceled while keeping their records', () => {
     await assert.rejects(run(pending+' 视频生成失败'),e=>e.kind==='generation');
     await assert.rejects(run(pending+' 近7天视频额度不足'),e=>e.kind==='quota');
     await assert.rejects(run(pending,{cancel:true}),e=>e.kind==='canceled');
+  });
+
+  test('only the unchanged sent prompt is exempt from draft protection', () => {
+    const code=fs.readFileSync(path.join(__dirname,'../src/guest-preload.js'),'utf8');
+    const input={value:'发出的消息'};
+    const video={submittedText:input.value,lastAction:0};
+    const guard=Function('video','composerTextarea',code.slice(code.indexOf('function manualInProgress()'),code.indexOf('const MESSAGE_ID ='))+';return manualInProgress;')(video,()=>input);
+    assert.equal(guard(),false);
+    input.value+='!';
+    assert.equal(guard(),true);
+    input.value=video.submittedText;
+    video.manualEdit=true;
+    assert.equal(guard(),true);
+    video.manualEdit=false;
+    video.lastAction=Date.now();
+    assert.equal(guard(),true);
+  });
+
+  test('automatic resubmission needs a single unambiguous transient failure, never a policy or quota error', () => {
+    const source = fs.readFileSync(path.join(__dirname,'../src/guest-preload.js'),'utf8');
+    const parse=Function('norm',source.slice(source.indexOf('const VIDEO_QUOTA_RE ='),source.indexOf('function agentStopButton()'))+';return readVideoFeedback;')(s=>s.trim());
+    const may = text=>parse(text,'【最高指令结束·m-test】').retryable;
+    const receipt='生成失败｜视频工具完整性检查未通过，未产出视频';
+    assert.ok(may(receipt));
+    assert.ok(may('生成失败｜完整性检查未通过'));
+    assert.ok(may('【任务结果·m-test】生成失败｜服务器繁忙'));
+    for(const text of ['生成中｜服务器繁忙','生成失败｜状态未知','生成失败｜审核未通过','生成失败｜安全检查拦截',
+        '生成失败｜不支持该模型','生成失败｜超时','生成失败｜额度不足','生成失败｜无法生成','生成失败｜网络异常',
+        '【任务结果·m-other】'+receipt,receipt+'。仍在生成中','额度不足｜已达上限\\n'+receipt,
+        '已完成｜已附上视频\\n'+receipt,'生成失败｜安全检查未通过\\n'+receipt,receipt+'\\n生成中｜正在处理']) {
+      assert.equal(may(text),false,text);
+    }
   });
 
   test('explicit failure: unnumbered and split receipts, streaming corrections and wrong turns', () => {
@@ -624,6 +738,26 @@ test('queued jobs can be canceled while keeping their records', () => {
     }
     for(const unrelated of ['固定格式：'+receipt,'【任务结果·m-other】  '+receipt,'【任务结果·m-other】生成中｜'+banner,
       '本次不是额度不足｜无需升级']) assert.equal(read(unrelated).quota,false,unrelated);
+  });
+
+  test('safety and tool failures are terminal only for this turn; never imply quota or model limits', () => {
+    const source=fs.readFileSync(path.join(__dirname,'..','src','guest-preload.js'),'utf8');
+    const parse=Function('norm',source.slice(source.indexOf('const VIDEO_QUOTA_RE ='),source.indexOf('function agentStopButton()'))+';return readVideoFeedback;')(s=>s.replace(/\s+/g,' ').trim());
+    const read=s=>parse(s,'【最高指令结束·m-own】');
+    for(const why of ['视频模型安全检查拦截，未产出视频','视频工具完整性检查未通过，未产出视频']){
+      const error='生成失败｜'+why;
+      for (const raw of [why, error,'生成中｜已受理，正在原生生成完整视频'+error,
+        '生成中｜已受理\n生 成\n失 败\n｜\n'+why,'【任务结果·m-own】'+error,
+        '【任务结果·m-own】生成中｜已受理'+error,'❌ 视频生成失败：'+why]) {
+        const result=read(raw);
+        assert.ok(result.explicitFailure && result.failure && !result.started && !result.limited && !result.quota,raw);
+        assert.equal(result.message,'生成失败：'+why+'。');
+      }
+      for(const raw of ['【任务结果·m-other】\n'+why,'【任务结果·m-other】生成中｜已受理'+error,
+        '【任务结果·m-other】\n'+error,'生成中｜不是'+error,'固定格式：'+error,
+        '如果'+why+'怎么办？',error+'\n已完成｜已出片']) assert.equal(read(raw).failure,false,raw);
+    }
+    assert.equal(read('生成失败｜视频工具完整性检查未通过，无法直接生成').limited,false);
   });
 
   test('same-task receipts and plain weekly quota; ignore noise, wrong IDs, negation and neutral quota words', () => {

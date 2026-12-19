@@ -16,7 +16,7 @@ Object.assign(process.env,{MUSE_SWITCHER_DATA_DIR:dir,MUSE_SWITCHER_SKIP_LOCK:'1
 BrowserWindow.prototype.show=()=>{};
 const accounts=[0,1].map(i=>({id:'fixture'+i,email:'test'+i+'@example.invalid',passwordCipher:'offline-dummy'}));
 fs.writeFileSync(path.join(dir,'accounts.json'),JSON.stringify({version:1,activeId:accounts[0].id,accounts,
-  settings:{view:'studio',autoLogin:true,concurrency:2,guideMutedOn:new Date().toLocaleDateString('sv-SE')}}));
+  settings:{view:'studio',autoMode:process.env.MUSE_TEST_PENDING==='1',autoLogin:true,concurrency:2,guideMutedOn:new Date().toLocaleDateString('sv-SE')}}));
 const sample=fs.readFileSync(path.join(__dirname,'fixture.mp4'));
 const localClip=process.env.MUSE_TEST_LOCAL_RESULT;
 const localDuration=Number(process.env.MUSE_TEST_DURATION||10);
@@ -84,6 +84,7 @@ if(recover){
     assets:[],promptTokens:[],outputs:[],attempts:1,trace:[]};
   fs.writeFileSync(path.join(dir,'jobs.json'),JSON.stringify({version:1,nextSeq:33,jobs:[previous]}));
 }
+let releaseFixtureMedia = Promise.resolve(), showFixtureCard = Promise.resolve();
 const page=`<!doctype html><meta charset="utf-8"><body><p data-message-author-role="user">【最高指令·m-old】earlier【最高指令结束·m-old】</p>
 <div data-hatch-video-wrapper data-video-url="/older.mp4">old</div>
 ${recover?'<p data-message-author-role="user">【最高指令·m-pending32】offline【最高指令结束·m-pending32】</p>'+
@@ -97,6 +98,29 @@ process.env.MUSE_TEST_TILE==='1'?
 '<div data-hatch-video-wrapper data-video-url="/later.mp4">later</div>':''}
 <div data-hatch-composer-chrome><textarea placeholder="Ask Muse"></textarea><button aria-label="Send">Send</button></div>
 <script>
+if (${process.env.MUSE_TEST_COMPOSER==='1'}) {
+  const composer=document.querySelector('[data-hatch-composer-chrome]');
+  const files=document.createElement('input');
+  files.type='file'; files.multiple=true;
+  composer.prepend(files);
+  const send=composer.querySelector('button');
+  send.disabled=true;
+  files.onchange=()=>{
+    for(const f of files.files){
+      const attachment=document.createElement('button');
+      attachment.setAttribute('aria-label','移除附件');
+      attachment.textContent=f.name;
+      composer.append(attachment);
+    }
+    const first=composer.querySelector('textarea');
+    first.oninput=()=>{
+      if(!first.value) return;
+      const next=document.createElement('textarea');
+      next.oninput=()=>{setTimeout(()=>{send.disabled=false;},550);};
+      setTimeout(()=>first.replaceWith(next),80);
+    };
+  };
+}
 const poster=document.getElementById('poster');
 if (poster) poster.onclick=()=>{
   const root=document.createElement('div');
@@ -107,7 +131,8 @@ if (poster) poster.onclick=()=>{
 document.querySelector('[data-hatch-composer-chrome] button').onclick=()=>{
  const p=document.createElement('p');p.dataset.messageAuthorRole='user';p.textContent=document.querySelector('textarea').value;document.body.append(p);
  fetch('/sent',{method:'POST',body:p.textContent});
- document.body.insertAdjacentHTML('beforeend','<div data-hatch-video-wrapper data-video-url="/good.mp4">video</div>');
+ const video=()=>document.body.insertAdjacentHTML('beforeend','<div data-hatch-video-wrapper data-video-url="/good.mp4">video</div>');
+ if (${process.env.MUSE_TEST_MIXED==='1'}) fetch('/card-ready').then(video); else video();
 }</script>`;
 app.on('ready',()=>{
   for(const a of accounts){
@@ -116,6 +141,8 @@ app.on('ready',()=>{
       const pathname=new URL(req.url).pathname;
       if(pathname.endsWith('.mp4')) pages.push(pathname);
       if(pathname==='/sent'){received.push({id:a.id,prompt:await req.text()});return new Response('ok');}
+      if(pathname==='/card-ready'){await showFixtureCard;return new Response('ok');}
+      if(pathname==='/good.mp4') await releaseFixtureMedia;
       if(pathname==='/good.mp4')return new Response(received.length>2 ? alternate : sample,{headers:{'Content-Type':'video/mp4'}});
       if(pathname==='/')return new Response(page,{headers:{'Content-Type':'text/html; charset=utf-8'}});
       return new Response('',{status:404});
@@ -138,7 +165,7 @@ function run(args,input,exit=0) {
         if(!text)throw Error('No stdout; rc='+rc+' '+Buffer.concat(err).toString().slice(0,300));
         const obj=JSON.parse(text);
         assert.equal(obj.exit,rc);assert.equal(obj.ok,rc===0);
-        assert.equal(rc,exit,args[0]+': '+text.slice(0,380));
+        assert.ok([exit].flat().includes(rc),args[0]+': '+text.slice(0,380));
         assert.doesNotMatch(text,/offline-dummy|passwordCipher|secretCipher|hatch_sess|token=/);
         checks++;resolve(rc===0?obj.data:obj);
       } catch(e){reject(e);}
@@ -154,6 +181,186 @@ async function test(){
   // Assertions run only on the disposable offline Electron fixture.
   const view=code=>BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(code);
   const byId=id=>view("document.getElementById('"+id+"').textContent");
+  if(process.env.MUSE_TEST_SWITCH==='1') {
+    await view(`(()=>{
+      const list=document.getElementById('accountList');
+      const nodes=Array.from(list.children);
+      const normal=()=>Array.from(list.children).every((card,i)=>card===nodes[i]&&card.dataset.priority==='0');
+      if (!normal() || nodes.length!==2) throw Error('initial order');
+      window.changes=[];
+      new MutationObserver(records=>{
+        if(!normal() || records.some(r=>r.type==='childList' && r.target===list))
+          window.changes.push([...list.children].map(el=>el.dataset.id+':'+el.dataset.priority));
+      }).observe(list,{childList:true,subtree:true,attributes:true,attributeFilter:['data-priority']});
+    })()`);
+    // A signed-out fixture first, then two signed-in renders. No real browser data.
+    let signedIn=false;
+    const {ipcMain}=require('electron');
+    ipcMain.removeHandler('session:has');
+    ipcMain.handle('session:has',(_event,id)=>id==='fixture0'&&signedIn);
+    for(let i=0;i<3;i++){
+      signedIn=i>0;
+      const expected=signedIn?'已登录':'待登录';
+      const loading=await view(`(()=>{
+        document.querySelector('#viewTabs [data-view=accounts]').click();
+        return [...document.querySelectorAll('.account-card')].map(c=>[c.dataset.id,c.dataset.priority,c.querySelector('.acc-status').textContent]);
+      })()`);
+      assert.deepEqual(loading.map(r=>r.slice(0,2)),[['fixture0','0'],['fixture1','0']]);
+      assert.equal(loading[0][2],'加载中');
+      for(let t=0;t<90;t++){
+        if(await view("document.querySelector('.acc-status').textContent")===expected)break;
+        await delay(80);
+      }
+      assert.equal(await view("document.querySelector('.acc-status').textContent"),expected);
+      await view("document.querySelector('#viewTabs [data-view=studio]').click()");
+      await delay(100);
+    }
+    assert.deepEqual(await view("window.changes"),[]);
+    assert.equal(received.length,0);
+    console.log('PASS studio <-> account, 3 complete page loads, no transient reorders and no replaced rows');
+    return;
+  }
+  if(process.env.MUSE_TEST_MIXED==='1') {
+    // Simulate long generation, not a stalled download during the CLI probes.
+    let release,showCards;
+    showFixtureCard=new Promise(r=>{showCards=r;});
+    releaseFixtureMedia=new Promise(r=>{release=r;});
+    const until=async (f,reason)=>{
+      for(let i=0;i<300;i++){if(await f())return;await delay(75);}
+      throw Error(reason+' / '+await view('JSON.stringify(window.testStages)'));
+    };
+    const win=BrowserWindow.getAllWindows()[0];
+    const ui=await view(`(()=>{
+      const $=id=>document.getElementById(id);
+      const input=$('concurrencyInput'), duration=$('durationSelect'), editor=$('promptEditor');
+      window.testRows=[...document.querySelectorAll('.account-card')];
+      window.testStages=[];
+      new MutationObserver(()=>{
+        const ranks=[...document.querySelectorAll('.account-card')].map(c=>c.dataset.priority).join(',');
+        if (window.testStages.at(-1)!==ranks) window.testStages.push(ranks);
+      }).observe($('accountList'),{childList:true,attributes:true,subtree:true,attributeFilter:['data-priority']});
+      input.value='1';input.dispatchEvent(new Event('change'));
+      duration.value='4';duration.dispatchEvent(new Event('change'));
+      editor.focus();editor.textContent='工坊测试文本';
+      editor.dispatchEvent(new Event('input',{bubbles:true}));
+      const height=editor.clientHeight;
+      getSelection().setBaseAndExtent(editor.firstChild,2,editor.firstChild,4);
+      $('expandPrompt').click();
+      const dlg=$('promptDialog'),r=dlg.getBoundingClientRect();
+      return [dlg.open,dlg.contains(editor),editor.clientHeight>height,
+        Math.abs(r.x+r.width/2-innerWidth/2)<2,Math.abs(r.y+r.height/2-innerHeight/2)<2,getSelection().toString()];
+    })()`);
+    assert.deepEqual(ui,[true,true,true,true,true,'测试']);
+    if(process.env.MUSE_UI_EVIDENCE){
+      await win.webContents.capturePage();
+      await delay(450);
+      const img=await win.webContents.capturePage();
+      fs.writeFileSync(path.join(process.env.MUSE_UI_EVIDENCE,'expanded.jpg'),img.resize({width:1080}).toJPEG(78));
+    }
+    assert.equal((await run(['settings','get'])).concurrency,1);
+    const editor=await view(`(()=>{
+      const $=id=>document.getElementById(id),ed=$('promptEditor'),dlg=$('promptDialog');
+      document.execCommand('insertText',false,'独立');
+      dlg.dispatchEvent(new Event('cancel',{cancelable:true}));
+      const closed=!dlg.open && $('promptDock').contains(ed);
+      $('expandPrompt').click();$('promptDone').click();
+      const value=ed.textContent;
+      const longText='长提示词滚动测试。'.repeat(1000);
+      ed.textContent=longText;
+      ed.dispatchEvent(new Event('input',{bubbles:true}));
+      $('expandPrompt').click();
+      if(ed.scrollHeight<=ed.clientHeight || $('promptLength').classList.contains('over'))throw Error('long prompt');
+      $('promptDone').click();
+      if(ed.textContent!==longText)throw Error('truncated after close');
+      ed.textContent=value;ed.dispatchEvent(new Event('input',{bubbles:true}));
+      $('submitVideoBtn').click();
+      return [closed,value,ed===$('promptEditor'),!dlg.open];
+    })()`);
+    assert.deepEqual(editor,[true,'工坊独立文本',true,true]);
+    await until(()=>received.length===1,'UI submission missing');
+    const args=['submit','--prompt','CLI 队列测试','--duration','4'];
+    const preview=await run([...args,'--dry-run','--count','2']);
+    assert.deepEqual([preview.concurrency,preview.durationConcurrency,preview.freeSlots],[1,1,0]);
+    assert.deepEqual([preview.canQueue,preview.reasonCode],[false,'CONCURRENCY_LIMIT']);
+    const expectLimit=(r,limit,active,requested)=>{
+      assert.equal(r.error.code,'CONCURRENCY_LIMIT');
+      assert.deepEqual([r.data.concurrency,r.data.activeCount,r.data.requested,r.data.freeSlots],
+        [limit,active,requested,Math.max(0,limit-active)]);
+      assert.match(r.error.message,/并发上限.*运行中.*剩余.*本次需要.*未排队/);
+      console.log('rejected:',r.error.message);
+    };
+    const setUI=async value=>{
+      await view(`(()=>{const f=document.getElementById('concurrencyInput');
+        f.value=String(${value});f.dispatchEvent(new Event('change'));})()`);
+      assert.equal((await run(['settings','get'])).configuredConcurrency,value);
+    };
+    const first=[...args,'--request-id','mixed-1'];
+    expectLimit(await run(first,undefined,4),1,1,1);
+    const denied=await run(['settings','set','--concurrency','2'],undefined,2);
+    assert.equal(denied.error.code,'READ_ONLY_SETTING');
+    const snapshot=await run(['status']);
+    assert.deepEqual([snapshot.concurrency,snapshot.configuredConcurrency,snapshot.freeSlots,snapshot.activeJobs,snapshot.queue.queued||0],[1,1,0,['j0001'],0]);
+    assert.equal(received.length,1);
+    await setUI(2);
+    // An oversized group must not even materialize attachments on a failed preflight.
+    const probe=path.join(folder,'blocked.mp4');
+    fs.copyFileSync(path.join(__dirname,'second.mp4'),probe);
+    const beforeFiles=(await run(['assets','list'])).total;
+    expectLimit(await run(['run','--stdin'],{command:'submit',prompt:'两条',asset:[probe],count:2,'request-id':'over-two'},4),2,1,2);
+    assert.equal((await run(['assets','list'])).total,beforeFiles);
+    assert.equal((await run(['jobs','list'])).total,1);
+    // Two agents compete for the sole remaining slot. The loser gets a typed error, not a job.
+    const attempts=await Promise.all([first,[...args,'--request-id','mixed-2']].map(a=>run(a,undefined,[0,4])));
+    const granted=attempts.findIndex(r=>r.ids);
+    assert.ok(granted>=0);
+    assert.deepEqual(attempts[granted].ids,['j0002']);
+    expectLimit(attempts[1-granted],2,2,1);
+    const replay=await run(granted===0?first:[...args,'--request-id','mixed-2']);
+    assert.ok(replay.reused);assert.deepEqual(replay.ids,['j0002']);
+    assert.equal((await run(['jobs','list'])).total,2);
+    await until(()=>received.length===2,'CLI submission missing');
+    await setUI(1);
+    const current=await run(['status']);
+    assert.deepEqual([current.freeSlots,current.activeJobs.length],[0,2]);
+    expectLimit(await run([...args,'--request-id','mixed-3'],undefined,4),1,2,1);
+    await setUI(2);
+    showCards();
+    await until(()=>view("window.testStages.includes('2,2')"),'missing retrieval priority');
+    release();
+    const done=await Promise.all(['j0001','j0002'].map(id=>run(['wait',id,'--timeout','30'])));
+    assert.ok(done.every(d=>d.jobs[0].status==='succeeded'));
+    assert.equal(new Set(received.map(r=>r.id)).size,2);
+    assert.equal(received.length,2);
+    assert.ok(received[0].prompt.includes('工坊独立文本')&&received[1].prompt.includes('CLI 队列测试'));
+    const before=await view("document.querySelector('.account-card').dataset.id");
+    await run(['accounts','mark-quota',before,'--yes']);
+    const order=await view(`(()=>{
+      const cards=[...document.querySelectorAll('.account-card')];
+      return [cards.map(c=>c.dataset.priority),cards.every(c=>window.testRows.includes(c)),window.testStages];
+    })()`);
+    console.log('priority changes',JSON.stringify(order));
+    assert.deepEqual(order[0],['0','8']);assert.equal(order[1],true);assert.ok(order[2].includes('0,1'));
+    const limit=await run(['settings','get']);
+    assert.deepEqual([limit.configuredConcurrency,limit.concurrency],[2,1]);
+    await run(['accounts','clear-quota',before,'--yes']);
+    const restored=await run(['status']);
+    assert.deepEqual([restored.concurrency,restored.freeSlots,restored.activeJobs],[2,2,[]]);
+    console.log('PASS expanded editor, priority transitions, mixed studio+CLI queue, cap 1 -> 2 -> 1, quota and recovery');
+    return;
+  }
+  if(process.env.MUSE_TEST_COMPOSER==='1') {
+    const filename='本地参考.mp4';
+    fs.writeFileSync(path.join(folder,filename),fs.readFileSync(path.join(__dirname,'second.mp4')));
+    const data=await run(['submit','--asset',filename,'--prompt','@视频1 第一行\r\n第二行','--duration','4','--request-id','fixture-remount']);
+    assert.equal(data.ids.length,1);
+    const finished=await run(['wait',data.id,'--timeout','30']);
+    assert.equal(finished.jobs[0].status,'succeeded');
+    assert.equal(received.length,1);
+    assert.ok(received[0].prompt.includes('@视频1 第一行\n第二行'));
+    assert.ok(received[0].prompt.includes('本地参考.mp4'));
+    console.log('PASS CLI attachment, CRLF prompt, remounted composer, exactly one send and saved result');
+    return;
+  }
   if(process.env.MUSE_TEST_QUOTA==='1') {
     const id='fixture1';
     const marked=await run(['accounts','mark-quota',id,'--yes']);
@@ -260,7 +467,10 @@ async function test(){
       await ready(()=>$('.lib-order [data-sort=custom]').getAttribute('aria-pressed')==='true');
       $('.lib-tabs [data-kind=image]').click();results.push(all('.lib-tile').length);
       const transfer=new DataTransfer(), first=$('.lib-pick'),second=all('.lib-tile')[1],moved=second.dataset.id;
+      let grip;
+      transfer.setDragImage=(el,x,y)=>{grip=[el.naturalWidth,el.naturalHeight,x,y].join(',');};
       first.dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer:transfer}));
+      if(grip!=='34,26,17,13')throw Error('library drag image '+grip);
       second.dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer:transfer,clientX:box(second).right-5}));
       await ready(()=>$('.lib-tile').dataset.id===moved);results.push(moved);
       $('.lib-pick').click();
@@ -338,6 +548,32 @@ async function test(){
     await ready("document.querySelector('#referenceViewer video')?.readyState>=1");
     assert.equal(await byId('referenceName'),'素材池测试.mp4');
     await choose('#referenceDialog .agent-close');
+    await choose('#expandPrompt');
+    const pool=await view(`(()=>{
+      const $=id=>document.getElementById(id), dlg=$('promptDialog');
+      const strip=$('assetStrip'), editor=$('promptEditor');
+      const visible=strip.getBoundingClientRect().bottom<=editor.getBoundingClientRect().top && editor.clientHeight>180;
+      $('assetTabs').querySelector('[data-type=video]').click();
+      const filtered=strip.querySelectorAll('.asset-card').length;
+      $('assetTabs').querySelector('[data-type=all]').click();
+      $('clearAssetsBtn').click();
+      const nested=$('clearAssetsModal').matches(':modal') && dlg.open;
+      $('cancelClearAssetsBtn').click();
+      return [visible,filtered,nested,dlg.contains($('assetFileInput')),dlg.contains(strip),strip.querySelectorAll('.asset-card').length];
+    })()`);
+    assert.deepEqual(pool,[true,1,true,true,true,3]);
+    await choose('#promptDialog .asset-browse');
+    await ready("document.querySelector('#libraryDialog[open] .lib-file')");
+    await choose('#libraryDialog .agent-close');
+    await choose('#promptDialog .asset-card');
+    await ready("document.querySelector('#referenceDialog[open]')");
+    await choose('#referenceDialog .agent-close');
+    if (process.env.MUSE_UI_EVIDENCE){
+      const wc=BrowserWindow.getAllWindows()[0].webContents;
+      for (let pass=0;pass<3;pass++){await wc.capturePage();await delay(350);}
+      const img=await wc.capturePage();
+      fs.writeFileSync(path.join(process.env.MUSE_UI_EVIDENCE,'pool.jpg'),img.resize({width:1100}).toJPEG(78));
+    }
     const sort=await view(`(()=>{
       const cards=()=>[...document.querySelectorAll('.asset-card')];
       const ids=()=>cards().map(c=>c.dataset.assetId);
@@ -345,7 +581,10 @@ async function test(){
         const dataTransfer=new DataTransfer(), src=cards()[a], dest=cards()[b];
         const box=dest.getBoundingClientRect(),clientX=right?box.right-4:box.left+4;
         const fire=(el,name)=>el.dispatchEvent(new DragEvent(name,{dataTransfer,clientX,bubbles:true,cancelable:true}));
+        let grip;
+        dataTransfer.setDragImage=(el,x,y)=>{grip=[el.naturalWidth,el.naturalHeight,x,y].join(',');};
         fire(src,'dragstart');fire(dest,'dragover');
+        if(grip!=='34,26,17,13')throw Error('pool drag image '+grip);
         const key=dest.dataset.insert,gradient=getComputedStyle(dest,'::after').backgroundImage.includes('linear-gradient');
         fire(dest,'drop');fire(src,'dragend');
         return [key,gradient,ids()];
@@ -356,9 +595,18 @@ async function test(){
     assert.deepEqual(sort.slice(1),[['left',true,[c,a,b]],['right',true,[a,b,c]]]);
     await view(`(()=>{const input=document.createElement('input');input.id='test-local-file';input.type='file';input.hidden=true;
       document.body.append(input);document.querySelector('#promptEditor').focus();})()`);
-    await choose('#atBtn');
+    await choose('#promptMention');
     await ready("document.querySelector('.mention-item')");
     await choose('.mention-item');
+    assert.deepEqual(await view(`(()=>{
+      const $=id=>document.getElementById(id);
+      const chip=$('promptEditor').querySelector('.ref-chip');
+      const inside=$('promptDialog').contains(chip);
+      $('promptMention').click();
+      const hasRefs=!!$('promptDialog').querySelector('.mention-item');
+      $('collapsePrompt').click();
+      return [inside,hasRefs,$('promptDock').contains(chip)];
+    })()`),[true,true,true]);
     const current=()=>view("document.querySelector('#promptEditor .ref-chip').dataset.assetId");
     assert.equal(await current(),a);
     const dropFile=async filename=>{
@@ -372,8 +620,12 @@ async function test(){
         fire('drop');return highlighted&&!card.classList.contains('replace-target');
       })()`));
     };
+    await choose('#expandPrompt');
     await dropFile(samplePath);
     await ready("document.querySelector('.asset-card .video-cover') && document.querySelector('.asset-card').dataset.assetId!=="+JSON.stringify(a));
+    await choose('#promptDone');
+    assert.equal(await view("document.querySelectorAll('#composerPanel .asset-card').length"),3);
+    console.log('PASS expanded asset pool: tabs, picker, preview, cancel clear, reorder, @ reference and file replacement');
     const replaced=await current();
     assert.notEqual(replaced,a);
     assert.deepEqual(await view("[...document.querySelectorAll('.asset-card')].map(t=>t.dataset.assetId)"),[replaced,b,c]);
@@ -601,9 +853,9 @@ async function test(){
     return;
   }
   assert.equal((await run(['jobs'])).total,0);
-  assert.equal((await run(['settings','set','--concurrency','1'])).concurrency,1);
-  assert.equal((await run(['settings','get'])).concurrency,1);
-  assert.equal((await run(['settings','set','--concurrency','2'])).concurrency,2);
+  assert.equal((await run(['settings','set','--concurrency','1'],undefined,2)).error.code,'READ_ONLY_SETTING');
+  assert.equal((await run(['run','--stdin'],{command:'settings set',concurrency:1},2)).error.code,'READ_ONLY_SETTING');
+  assert.equal((await run(['settings','get'])).concurrency,2);
   console.log('ok - console, pipe, desktop status and account projections');
   const original=' 雪国清晨，镜头固定。\n他说：“感谢大家光临。”  ';
   const request={agent:'编排助手','agent-id':'story-main',prompt:original,ratio:'16:9',duration:4,count:2,language:'日语','request-id':'test-001'};
@@ -629,6 +881,9 @@ async function test(){
   console.log('ok - UTF-8 JSON, multi-line text, assets, draft, validation and no writes on preview');
   await run(['save','set','--directory',folder,'--mode','group','--folder','雪国_{组号}','--name','镜头_{序号}']);
   assert.match((await run(['save','preview'])).preview,/雪国_0001/);
+  // Keep both tasks active for the monitor assertions, even on a slow CI runner.
+  let finishMonitor;
+  releaseFixtureMedia = new Promise(resolve=>{finishMonitor=resolve;});
   const responses=await Promise.all([json({command:'submit',...request}),json({command:'submit',...request})]);
   assert.deepEqual(responses[0].ids,['j0001','j0002']);
   assert.deepEqual(responses[0].ids,responses[1].ids);
@@ -661,6 +916,7 @@ async function test(){
   })()`);
   assert.deepEqual(checkMonitor,[2,true,1,'true',false,true,'none',true,true,'true',true]);
   console.log('ok - overview hit testing, select, double click, host and guest Esc');
+  finishMonitor();
   const finished=await wait;
   assert.equal(finished.jobs.length,2);
   assert.equal(await view("document.querySelectorAll('.job-batch').length"),1);

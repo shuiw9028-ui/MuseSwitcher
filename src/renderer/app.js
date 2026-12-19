@@ -50,8 +50,8 @@
     info: null,
     accounts: [],
     activeId: null,
-    settings: { autoLogin: true, view: '', concurrency: 2, guideMutedOn: '' },
-    concurrencyMax: -1,
+    settings: { autoLogin: true, autoMode: false, view: '', concurrency: 2, guideMutedOn: '' },
+    copiesMax: -1,
     search: '',
     webview: null,
     generation: 0,
@@ -136,7 +136,7 @@
 
   function workerForAccount(accountId) {
     for (const worker of state.workers.values()) {
-      if (worker && !worker.finished && worker.accountId === accountId) return worker;
+      if (worker && (!worker.finished || worker.manualPage) && worker.accountId === accountId) return worker;
     }
     return null;
   }
@@ -188,18 +188,39 @@
     dialog.showModal();
   }
 
-  function statusFor(account) {
-    const ui = accountUi(account.id);
-    if (ui && ui.status === 'logging') return { dot: 'purple', label: '登录中' };
-    if (ui && ui.status === 'failed') return { dot: 'red', label: '登录失败' };
+  // Sort a display projection only. Worker selection and account storage have
+  // separate ordering rules. Group peers keep their original relative order.
+  function statusFor(account, last, duration) {
     const worker = workerForAccount(account.id);
-    if (worker) return { dot: 'purple', label: '生成中' };
-    if (quotaBlocked(account)) return { dot: 'amber', label: '额度不足' };
-    if (account.modelLimited) return { dot: 'gray', label: '旧模型', meta: '最多 10 秒' };
-    if (state.activeId === account.id && state.mode === 'loading' && state.view === 'accounts') return { dot: 'purple', label: '加载中' };
-    if (state.activeId === account.id && state.mode === 'manual' && state.view === 'accounts') return { dot: 'amber', label: '待登录' };
-    if (account.hasSession) return { dot: 'green', label: '已登录' };
-    return { dot: '', label: '未登录' };
+    const ui = accountUi(account.id);
+    if (worker && !worker.manualPage) {
+      if (worker.retrieveOnly || MEDIA_STAGES.has(worker.stage) || worker.stage==='waiting_more')
+        return {rank:2, dot:'blue', label:'取回中'};
+      return {rank:1, dot:'purple', label:'生成中'};
+    }
+    if (quotaBlocked(account)) return {rank:8, dot:'gray', label:'额度不足'};
+    if (ui?.status==='failed') return {rank:6, dot:'red', label:'登录失败'};
+    if (state.loginTasks.has(account.id)) return {rank:3, dot:'purple', label:'登录中'};
+    if (worker?.manualPage) return {rank:3,dot:'purple',label:'手动对话'};
+    if (account.hasPassword===false) return {rank:7, dot:'gray', label:'缺少登录信息'};
+    if (!account.hasSession && !state.settings.autoLogin) return {rank:6, dot:'amber', label:'未登录'};
+    if (account.modelLimited && duration>10) return {rank:7, dot:'gray', label:'时长受限',meta:'最多 10 秒'};
+    if (last?.status==='failed' && !last.quotaError) return {rank:5, dot:'red', label:'上次生成失败'};
+    if (last?.status==='pending_download') return {rank:4,dot:'amber',label:last.stage==='unconfirmed'?'待确认':'待取回'};
+    if (account.modelLimited) return {rank:0, dot:'gray', label:'时长受限', meta:'最多 10 秒'};
+    return {rank:0, dot:account.hasSession?'green':'', label:account.hasSession?'已登录':'未登录'};
+  }
+
+  // Opening the account webview is navigation, not a change in availability.
+  // Keep the row's business priority even while its page is loading.
+  function accountRow(account, last, duration) {
+    const row=statusFor(account,last,duration);
+    if (state.view!=='accounts' || account.id!==state.activeId || quotaBlocked(account) ||
+        workerForAccount(account.id) || state.loginTasks.has(account.id)) return row;
+    if (state.mode==='loading') return {...row,dot:'purple',label:'加载中'};
+    if (state.mode==='logging') return {...row,dot:'purple',label:'登录中'};
+    if (state.mode==='manual') return {...row,dot:'amber',label:'待登录'};
+    return row;
   }
 
   function typeCounts(assets = state.studio.assets) {
@@ -406,117 +427,157 @@
     }
   }
 
+  const accountMotion = new WeakMap();
+  function arrangeAccounts(container, rows) {
+    const old=Array.from(container.children);
+    if (old.length===rows.length && rows.every((el,i)=>el===old[i])) return;
+    const animate = old.length && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const top=container.scrollTop, box=container.getBoundingClientRect();
+    const before=new Map();
+    // Measure the actual position mid-flight before cancelling a prior move.
+    if (animate) for (const el of old) before.set(el,el.getBoundingClientRect().top);
+    const keep=new Set(rows);
+    for (const el of old) {
+      accountMotion.get(el)?.cancel();
+      if (!keep.has(el)) el.remove();
+    }
+    for (let i=0;i<rows.length;i++) {
+      const here=container.children[i] || null;
+      if (here===rows[i]) continue;
+      if (container.moveBefore && rows[i].isConnected) container.moveBefore(rows[i],here);
+      else container.insertBefore(rows[i],here);
+    }
+    container.scrollTop=top;
+    if (!animate) return;
+    const positions=rows.map(el=>el.getBoundingClientRect());
+    rows.forEach((el,i)=>{
+      const from=before.get(el), r=positions[i], dy=from-r.top;
+      if (!Number.isFinite(dy) || Math.abs(dy)<1) return;
+      if (Math.max(from,r.top)+r.height<box.top || Math.min(from,r.top)>box.bottom) return;
+      const offset=Math.sign(dy)*Math.min(Math.abs(dy),box.height);
+      const motion=el.animate([
+        {transform:`translateY(${offset}px)`,opacity:Math.abs(dy)>r.height*1.6 ? .68 : .91},
+        {transform:'translateY(0px)',opacity:1}
+      ],{duration:Math.min(480,260+Math.abs(offset)*.55),easing:'cubic-bezier(.2,.74,.2,1)'});
+      accountMotion.set(el,motion);
+    });
+  }
+
   function renderAccountList() {
-    const container = $('accountList');
-    const keepScroll = container.scrollTop;
-    container.replaceChildren();
-    $('accountCount').textContent = String(state.accounts.length);
-    const q = state.search.trim().toLowerCase();
-    const visible = state.accounts.filter((account) => !q || account.email.toLowerCase().includes(q));
-
-    if (!state.accounts.length) {
-      const empty = document.createElement('div');
-      empty.className = 'list-empty';
-      const strong = document.createElement('strong');
-      strong.textContent = '还没有账号';
-      empty.append(strong, document.createTextNode('点击上方“导入账号”添加'));
-      container.append(empty);
-      container.scrollTop = 0;
-      return;
+    const container=$('accountList');
+    $('accountCount').textContent=String(state.accounts.length);
+    const q=state.search.trim().toLowerCase();
+    const duration=Number($('durationSelect').value)||30;
+    state.accountListDuration=duration;
+    // Do not wait for the next account poll when a timed quota block expires.
+    const now=Date.now();
+    const expiry=state.accounts.reduce((ts,a)=>!a.manualQuotaBlocked && a.quotaBlockedUntil>now ?
+      Math.min(ts,a.quotaBlockedUntil):ts,Infinity);
+    if (state.quotaExpiry!==expiry) {
+      clearTimeout(state.quotaTimer);
+      state.quotaExpiry=expiry;
+      if (Number.isFinite(expiry)) state.quotaTimer=setTimeout(()=>{
+        state.quotaExpiry=null;
+        renderAccountList();renderStudioSummary();scheduleJobs();
+      },Math.min(2147483647,expiry-now+25));
     }
+    const latest=new Map();
+    for (const job of state.jobs) {
+      if (!job.accountId || !['failed','pending_download','succeeded'].includes(job.status)) continue;
+      const prior=latest.get(job.accountId);
+      if (!prior || (job.startedAt||job.createdAt||0)>(prior.startedAt||prior.createdAt||0) ||
+          ((job.startedAt||job.createdAt)===(prior.startedAt||prior.createdAt) && job.seq>prior.seq))
+        latest.set(job.accountId,job);
+    }
+    const visible=state.accounts.filter(a=>!q||a.email.toLowerCase().includes(q))
+      .map(account=>({account,st:accountRow(account,latest.get(account.id),duration)}))
+      .sort((a,b)=>a.st.rank-b.st.rank);
     if (!visible.length) {
-      const empty = document.createElement('div');
-      empty.className = 'list-empty';
-      empty.textContent = '没有匹配的账号';
-      container.append(empty);
-      container.scrollTop = 0;
+      const empty=makeEl('div','list-empty');
+      if (state.accounts.length) empty.textContent='没有匹配的账号';
+      else empty.append(makeEl('strong','','还没有账号'),document.createTextNode('点击上方“导入账号”添加'));
+      container.replaceChildren(empty);
       return;
     }
 
-    for (const account of visible) {
-      const card = document.createElement('div');
-      const selected = account.id === visibleAccountId();
-      card.className = `account-card${selected ? ' active' : ''}`;
-      card.setAttribute('aria-pressed',String(selected));
-      card.dataset.id = account.id;
-      card.tabIndex = 0;
-      card.setAttribute('role', 'button');
-      card.setAttribute('aria-label', `切换到 ${account.email}`);
-      card.title = account.email;
-
-      const avatar = document.createElement('div');
-      avatar.className = 'avatar';
-      applyAvatar(avatar, account);
-
-      const main = document.createElement('div');
-      main.className = 'acc-main';
-      const email = document.createElement('div');
-      email.className = 'acc-email';
-      email.textContent = account.email;
-      const meta = document.createElement('div');
-      meta.className = 'acc-meta';
-      const st = statusFor(account);
-      card.classList.toggle('quota-empty', quotaBlocked(account));
-      const dot = document.createElement('span');
-      dot.className = `dot ${st.dot}`.trim();
-      const label = document.createElement('span');
-      label.textContent = st.label;
-      meta.append(dot, label);
+    const existing=new Map(Array.from(container.children,el=>[el.dataset.id,el]));
+    const selected=visibleAccountId();
+    const rows=visible.map(({account,st})=>{
+      const card=existing.get(account.id)||createAccountCard(account.id);
+      card.classList.toggle('active',account.id===selected);
+      card.setAttribute('aria-pressed',String(account.id===selected));
+      const blocked=quotaBlocked(account);
+      const signature=JSON.stringify([account.email,st,blocked,account.quotaBlockedUntil,account.manualQuotaBlocked,account.durationWarning]);
+      if (signature===card.rowSignature) return card;
+      card.rowSignature=signature;
+      card.dataset.priority=String(st.rank);
+      card.classList.toggle('quota-empty',blocked);
+      card.classList.toggle('unavailable',st.rank>=6);
+      card.setAttribute('aria-label',`切换到 ${account.email}，${st.label}`+(account.durationWarning?'，时长异常，降低优先级':''));
+      card.title=account.email;
+      applyAvatar(card.querySelector('.avatar'),account);
+      card.querySelector('.acc-email').textContent=account.email;
+      card.querySelector('.acc-delete').setAttribute('aria-label',`删除 ${account.email}`);
+      const meta=card.querySelector('.acc-meta');
+      meta.title=blocked ? (account.manualQuotaBlocked?'手动标记额度不足，已暂停新任务':
+        'Muse 提示额度不足，本地暂停至 '+formatDateTime(account.quotaBlockedUntil)) :
+        st.label==='时长受限'?'根据历史回执按最多 10 秒调度，不能据此确定模型版本':'';
+      meta.querySelector('.dot').className=('dot '+st.dot).trim();
+      meta.querySelector('.acc-status').textContent=st.label;
+      const sub=meta.querySelector('.acc-limit');
+      sub.hidden=!st.meta;
+      sub.textContent=st.meta?'· '+st.meta:'';
+      const flag=meta.querySelector('.account-duration-flag');
       if (account.durationWarning) {
-        const w = account.durationWarning;
-        const flag = makeEl('span','account-duration-flag','时长异常');
-        flag.title = '上次要求 ' + w.expectedDuration + ' 秒，实际 ' + formatVideoDuration(w.actualDuration)
-          + '。调度时优先使用其他正常账号，下次时长正常后自动解除。';
-        card.setAttribute('aria-label',card.getAttribute('aria-label')+'，时长异常，降低优先级');
-        meta.append(flag);
-      }
-      if (st.meta) {
-        const sep = document.createElement('span');
-        sep.className = 'sep';
-        sep.textContent = '·';
-        const metaText = document.createElement('span');
-        metaText.textContent = st.meta;
-        meta.append(sep, metaText);
-      }
-      if (quotaBlocked(account)) meta.title=account.manualQuotaBlocked
-        ? '手动标记额度不足，已暂停新任务'
-        : 'Muse 提示额度不足，本地暂停至 '+formatDateTime(account.quotaBlockedUntil);
-      if (st.label === '旧模型') meta.title = '该账号没有新视频模型，最长只能生成 10 秒；仅作为兜底使用';
-      const quotaBtn=makeEl('button','acc-quota',account.manualQuotaBlocked?'手动':'额度');
-      quotaBtn.type='button';
-      quotaBtn.title=account.manualQuotaBlocked?'解除手动额度标记':'查看额度状态或手动标记额度不足';
-      quotaBtn.setAttribute('aria-label',account.email+' · '+quotaBtn.title);
-      quotaBtn.setAttribute('aria-haspopup','dialog');
-      quotaBtn.classList.toggle('marked',!!account.manualQuotaBlocked);
-      const quotaSettings=e=>{e.preventDefault();e.stopPropagation();openQuotaDialog(account.id);};
-      quotaBtn.onclick=quotaSettings;
-      card.addEventListener('contextmenu',quotaSettings);
-      meta.append(quotaBtn);
-      main.append(email, meta);
+        const w=account.durationWarning;
+        const note=flag||makeEl('span','account-duration-flag','时长异常');
+        note.title='上次要求 '+w.expectedDuration+' 秒，实际 '+formatVideoDuration(w.actualDuration)
+          +'。调度时优先使用其他正常账号，下次时长正常后自动解除。';
+        if (!flag) sub.before(note);
+      } else flag?.remove();
+      const btn=meta.querySelector('.acc-quota');
+      btn.textContent=account.manualQuotaBlocked?'手动':'额度';
+      btn.title=account.manualQuotaBlocked?'解除手动额度标记':'查看额度状态或手动标记额度不足';
+      btn.setAttribute('aria-label',account.email+' · '+btn.title);
+      btn.classList.toggle('marked',!!account.manualQuotaBlocked);
+      return card;
+    });
+    arrangeAccounts(container,rows);
+  }
 
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'acc-delete';
-      del.title = '删除账号';
-      del.setAttribute('aria-label', `删除 ${account.email}`);
-      del.innerHTML = ICONS.trash;
-      del.addEventListener('click', (event) => {
-        event.stopPropagation();
-        openDeleteModal(account);
-      });
-
-      card.addEventListener('click', () => onAccountClick(account.id));
-      card.addEventListener('keydown', (event) => {
-        if (event.target !== card) return;
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          onAccountClick(account.id);
-        }
-      });
-      card.append(avatar, main, del);
-      container.append(card);
-    }
-    container.scrollTop = keepScroll;
+  function createAccountCard(id) {
+    const card=makeEl('div','account-card');
+    card.dataset.id=id;
+    card.tabIndex=0;
+    card.setAttribute('role','button');
+    const main=makeEl('div','acc-main');
+    const meta=makeEl('div','acc-meta');
+    const quota=makeEl('button','acc-quota');
+    quota.type='button';
+    quota.setAttribute('aria-haspopup','dialog');
+    const configure=e=>{e.preventDefault();e.stopPropagation();openQuotaDialog(id);};
+    quota.onclick=configure;
+    card.addEventListener('contextmenu',configure);
+    meta.append(makeEl('span','dot'),makeEl('span','acc-status'),makeEl('span','acc-limit'),quota);
+    main.append(makeEl('div','acc-email'),meta);
+    const del=makeEl('button','acc-delete');
+    del.type='button';
+    del.title='删除账号';
+    del.innerHTML=ICONS.trash;
+    del.onclick=e=>{
+      e.stopPropagation();
+      const account=state.accounts.find(a=>a.id===id);
+      if(account) openDeleteModal(account);
+    };
+    card.onclick=()=>onAccountClick(id);
+    card.onkeydown=e=>{
+      if (e.target===card && (e.key==='Enter'||e.key===' ')) {
+        e.preventDefault();
+        onAccountClick(id);
+      }
+    };
+    card.append(makeEl('div','avatar'),main,del);
+    return card;
   }
 
   // Capacity includes busy accounts so an active group cannot change the
@@ -526,26 +587,147 @@
     return state.accounts.filter(a => accountBaseEligible(a) && (!a.modelLimited || duration <= 10)).length;
   }
 
+  // One queue for the studio, all CLI agents and explicit retrievals.
+  // A depleted account may still read its old results, so keep a limit even
+  // when there are no remaining accounts eligible for a new submission.
+  function queueMaximum() {
+    return Math.min(4, state.accounts.filter(accountBaseEligible).length) || 4;
+  }
+
+  function queueLimit() {
+    return Math.min(queueMaximum(),Math.max(1,Math.floor(Number(state.settings.concurrency)||2)));
+  }
+
+  function queueSnapshot() {
+    const activeJobs = Array.from(state.workers.values()).filter(w=>!w.finished).map(w=>w.jobId);
+    const concurrency=queueLimit();
+    return {concurrency, configuredConcurrency:state.settings.concurrency, activeJobs,
+      freeSlots: Math.max(0,concurrency-activeJobs.length)};
+  }
+
   function selectedConcurrency() {
-    return Math.min(4, effectiveAccountCount(), Math.max(1, Math.floor(Number(state.settings.concurrency) || 1)));
+    return Math.min(effectiveAccountCount(), queueLimit());
+  }
+
+  // Copies belong to the current submission. Concurrency belongs to the queue.
+  // A batch reserves distinct accounts, even if some will run later.
+  function selectedCopies() {
+    return Math.min(4, effectiveAccountCount(), Math.max(1, Math.floor(Number($('copiesSelect').value) || 1)));
+  }
+
+  // Queue-wide input is independent of the duration selected in the editor.
+  // A long-video draft must not reduce the limit for unrelated short jobs.
+  function renderQueueLimit() {
+    const field = $('concurrencyInput');
+    const max = queueMaximum();
+    const value = queueLimit();
+    field.max = String(max);
+    field.title = `可输入 1–${max}，仅工坊可修改。CLI 共用此上限，超限不排队`;
+    if (document.activeElement !== field) field.value = String(value);
+    $('limitDown').disabled = value <= 1;
+    $('limitUp').disabled = value >= max;
+  }
+
+  function autoModeEnabled() {
+    return state.settings.autoMode === true && !$('autoModeToggle').disabled;
+  }
+
+  function bindAutoMode() {
+    const toggle = $('autoModeToggle');
+    toggle.addEventListener('change', async () => {
+      const enabled = toggle.checked;
+      toggle.disabled = true;
+      // Stop any not-yet-sent recovery immediately. Do not stop a normal
+      // submission, a transfer, or observation of an already sent prompt.
+      const notify = value => {
+        for (const w of state.workers.values()) {
+          if (w.finished) continue;
+          try { w.wv.send('host:auto-mode', value); } catch {}
+        }
+      };
+      if (!enabled) notify(false);
+      try {
+        const result = await window.museApp.updateSettings({autoMode:enabled});
+        if (!result?.ok || result.settings?.autoMode !== enabled) throw Error();
+        state.settings.autoMode = enabled;
+        toast(enabled ? '自动模式已开启：原任务只读查收一次；明确失败且可重试时最多补提一次，可能消耗额度。'
+          : '自动模式已关闭，仍会正常等候并保存成片。', 'info', 5000);
+      } catch {
+        toast('自动模式保存失败，已恢复原设置', 'error');
+      } finally {
+        toggle.disabled = false;
+        toggle.checked = state.settings.autoMode === true;
+        notify(toggle.checked);
+        if (toggle.checked) scheduleJobs();
+      }
+    });
+  }
+
+  function bindQueueLimit() {
+    const field = $('concurrencyInput');
+    let revision = 0;
+    const commit = async requested => {
+      const previous = state.settings.concurrency;
+      const max = Number(field.max);
+      if (!Number.isInteger(requested)) {
+        field.value = String(Math.min(previous, max));
+        toast(`并发上限请输入 1–${max} 的整数`, 'info');
+        return;
+      }
+      const value = Math.min(max, Math.max(1, requested));
+      if (value !== requested) toast(`当前并发上限范围为 1–${max}，已调整为 ${value}`, 'info');
+      field.value = String(value);
+      if (previous === value) return;
+      const current = ++revision;
+      state.settings.concurrency = value;
+      renderStudioSummary();
+      try {
+        const result = await window.museApp.updateSettings({concurrency:value});
+        if (!result?.ok) throw Error('save');
+      } catch {
+        if (current !== revision) return;
+        state.settings.concurrency = previous;
+        field.value = String(Math.min(previous, Number(field.max)));
+        renderStudioSummary();
+        toast('并发上限保存失败，已恢复原设置', 'error');
+        return;
+      }
+      if (current === revision) scheduleJobs();
+    };
+    field.addEventListener('focus',()=>field.select());
+    field.addEventListener('change',()=>commit(field.valueAsNumber));
+    field.addEventListener('keydown',event=>{
+      if (!['Escape','Enter'].includes(event.key) || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key==='Escape') field.value=String(Math.min(Number(field.max),state.settings.concurrency));
+      else commit(field.valueAsNumber);
+      field.blur();
+    });
+    for (const [id,delta] of [['limitDown',-1],['limitUp',1]]) {
+      $(id).addEventListener('click',()=>commit(Number(field.value)+delta));
+    }
   }
 
   function renderSettings() {
     $('autoLoginToggle').checked = state.settings.autoLogin !== false;
+    if (!$('autoModeToggle').disabled) $('autoModeToggle').checked = state.settings.autoMode === true;
+    renderQueueLimit();
     const max = Math.min(4, effectiveAccountCount());
-    const select = $('concurrencySelect');
-    if (max !== state.concurrencyMax) {
-      state.concurrencyMax = max;
-      const root = select.closest('.ui-select');
+    const copies = $('copiesSelect');
+    if (max !== state.copiesMax) {
+      state.copiesMax = max;
+      const previous = Number(copies.value) || 1;
+      const root = copies.closest('.ui-select');
       closeUiSelect(root);
-      rebuildUiSelectOptions(root, max ? Array.from({length:max}, (_,i) => String(i+1)) : ['0']);
+      rebuildUiSelectOptions(root,max ? Array.from({length:max}, (_,i) => String(i+1)) : ['0']);
+      copies.value = String(previous <= max ? previous : max ? 1 : 0);
     }
     const n = selectedConcurrency();
-    select.value = String(n);
-    select.disabled = $('concurrencyTrigger').disabled = !n;
     $('submitVideoBtn').disabled = !n || !!state.studio.submitting;
-    $('submitVideoBtn').title = n ? `使用 ${n} 个不同账号，每个账号生成 1 条视频` : '当前时长没有可用账号';
-    syncUiSelect(select);
+    copies.disabled = $('copiesTrigger').disabled = !n;
+    $('submitVideoBtn').title = n ? `本次生成 ${selectedCopies()} 条，当前条件下最多同时运行 ${n} 条` : '当前时长没有可用账号';
+    syncUiSelect(copies);
   }
 
   function renderNavControls() {
@@ -568,7 +750,7 @@
   /* ------------------------------------------------------------ toast / overlays */
 
   function toast(message, type = 'info', duration = 3200) {
-    const stack = $('toastStack');
+    const stack = $('promptDialog').open ? $('promptToasts') : $('toastStack');
     while (stack.children.length >= 4) stack.firstElementChild && stack.firstElementChild.remove();
     const item = document.createElement('div');
     item.className = `toast ${type}`;
@@ -1026,7 +1208,7 @@
     state.suppressReadyToast = !!options.silent;
     state.isInitialSwitch = !!options.initial;
     state.autoHintShown = false;
-    state.ui.delete(id);
+    if (accountUi(id)?.status!=='failed') state.ui.delete(id);
     window.museApp.activateAccount(id).catch(() => {});
 
     renderAll();
@@ -1360,20 +1542,39 @@
   }
 
   function renderStudioSummary() {
+    renderSettings();
     const capacity = effectiveAccountCount();
     const duration = Number($('durationSelect').value) || 30;
+    if (state.accountListDuration !== duration) {
+      state.accountListDuration=duration;
+      renderAccountList();
+    }
     const free = state.accounts.filter(a => accountBaseEligible(a) && (!a.modelLimited || duration <= 10) &&
       !workerForAccount(a.id) && !state.loginTasks.has(a.id) && !(state.webview && a.id === state.activeId)).length;
-    const n = selectedConcurrency();
-    $('poolSummary').textContent = state.accounts.length ? `可用 ${capacity}${free < capacity ? ' · 空闲 ' + free : ''}` : '号池为空';
+    const n = selectedCopies();
+    const slots = Math.max(0, selectedConcurrency() - [...state.workers.values()].filter(w=>!w.finished).length);
+    const summary = $('poolSummary');
+    summary.dataset.state = !capacity ? 'empty' : free ? 'ready' : 'busy';
+    const summaryText = state.accounts.length ? `可用 ${capacity}${free < capacity ? ' · 空闲 ' + free : ''}` : '暂无账号';
+    if (summary.textContent !== summaryText) summary.textContent = summaryText;
+    summary.title = `按当前 ${duration} 秒计算：${capacity} 个账号可用，其中 ${free} 个空闲`;
     $('poolHint').textContent = !state.accounts.length ? '先导入账号'
-      : n ? `${n} 个账号 · 各 1 条${free < n ? '，等待空闲' : ''}`
-      : state.accounts.some(accountBaseEligible) ? '旧模型仅支持 10 秒内' : state.accounts.some(quotaBlocked) ? '额度不足' : '没有可用账号';
-    renderSettings();
-
+      : n ? Math.min(free,slots)<n ? '空闲后自动生成' : `本次 ${n} 条`
+      : state.accounts.some(accountBaseEligible) ? '当前账号按 10 秒以内调度' : state.accounts.some(quotaBlocked) ? '额度不足' : '没有可用账号';
     $('monitorCount').textContent = String(state.workers.size);
     $('openMonitorBtn').disabled = state.workers.size === 0;
     updateWorkerMonitorUi();
+  }
+
+  // Give Chromium a small, transparent grip instead of a full tile and
+  // filename. Preload the drag image before dragstart (also used by the library).
+  const dragGrip = new Image(34,26);
+  dragGrip.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="34" height="26" viewBox="0 0 34 26">' +
+    '<rect x="1" y="1" width="32" height="24" rx="8" fill="white" fill-opacity=".72" stroke="#998cef" stroke-opacity=".7"/>' +
+    '<path d="M11 10h.01M17 10h.01M23 10h.01M11 16h.01M17 16h.01M23 16h.01" stroke="#6655d8" stroke-width="3" stroke-linecap="round"/></svg>');
+  function useDragGrip(event) {
+    if (dragGrip.naturalWidth) event.dataTransfer?.setDragImage?.(dragGrip,17,13);
   }
 
   function renderAssetCounts() {
@@ -1388,6 +1589,7 @@
       if (badge) badge.textContent = String(type === 'all' ? total : (counts[type] || 0));
     }
     $('clearAssetsBtn').disabled = total === 0;
+    $('promptMention').disabled = total === 0;
   }
 
   function assetThumbSvg(asset) {
@@ -1459,6 +1661,7 @@
       try {
         event.dataTransfer.effectAllowed = 'move';
         event.dataTransfer.setData('application/x-muse-asset', asset.id);
+        useDragGrip(event);
         event.dataTransfer.setData('text/plain', asset.id);
       } catch {}
       requestAnimationFrame(() => card.classList.add('dragging'));
@@ -1937,6 +2140,7 @@
     if (!editor) return;
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
+      if ($('promptDialog').open) collapsePrompt();
       submitVideoJob();
       return;
     }
@@ -1971,9 +2175,90 @@
     }
   }
 
+// Move the real editor instead of converting markup to text or keeping two
+  // drafts. The @ chips, selection, native undo and debounce all stay together.
+  function moveComposer(target) {
+    const body=$('composerBody'), strip=$('assetStrip'), left=strip.scrollLeft;
+    if (target.moveBefore) target.moveBefore(body,target.firstElementChild);
+    else target.prepend(body);
+    strip.scrollLeft=left;
+  }
+
+  function promptCaret() {
+    const sel = window.getSelection(), editor=editorRoot();
+    if (!sel?.rangeCount || !editor.contains(sel.anchorNode) || !editor.contains(sel.focusNode)) return null;
+    return [sel.anchorNode,sel.anchorOffset,sel.focusNode,sel.focusOffset];
+  }
+
+  function focusPrompt(caret, scroll) {
+    const editor=editorRoot();
+    editor.focus({preventScroll:true});
+    if (caret && editor.contains(caret[0]) && editor.contains(caret[2])) {
+      try { window.getSelection().setBaseAndExtent(...caret); } catch { placeCaretAtEnd(); }
+    }
+    editor.scrollTop=scroll;
+    if (caret && window.getSelection()?.rangeCount) {
+      const r=window.getSelection().getRangeAt(0).getBoundingClientRect();
+      const box=editor.getBoundingClientRect();
+      if (r.height && (r.bottom>box.bottom || r.top<box.top)) editor.scrollTop+=r.top-box.top-box.height/2;
+    }
+  }
+
+  function collapsePrompt() {
+    const dialog=$('promptDialog');
+    if ($('composerBody').parentElement===$('composerPanel')) return;
+    const caret=promptCaret(), scroll=editorRoot().scrollTop;
+    closeMention();
+    if (dialog.open) dialog.close();
+    moveComposer($('composerPanel'));
+    $('expandPrompt').setAttribute('aria-expanded','false');
+    focusPrompt(caret,scroll);
+    scheduleStudioDraftSave();
+  }
+
+  function bindPromptDialog(editor) {
+    const dialog=$('promptDialog'), expand=$('expandPrompt'), at=$('promptMention');
+    const count=()=>{
+      if (!dialog.open) return;
+      const n=serializePrompt(capturePromptTokens(),state.studio.assets).length;
+      $('promptLength').textContent=n.toLocaleString('zh-CN')+' / 16,000';
+      $('promptLength').classList.toggle('over',n>16000);
+      at.disabled=!state.studio.assets.length;
+    };
+    new MutationObserver(count).observe(editor,{childList:true,subtree:true,characterData:true});
+    expand.innerHTML=ICONS.expand;
+    $('collapsePrompt').innerHTML=ICONS.shrink;
+    for (const b of [expand,$('collapsePrompt'),$('promptDone'),at])
+      b.addEventListener('mousedown',e=>e.preventDefault());
+    expand.onclick=()=>{
+      if (dialog.open) return;
+      const caret=promptCaret(), scroll=editor.scrollTop;
+      closeMention();
+      moveComposer($('promptPaper'));
+      dialog.showModal();
+      expand.setAttribute('aria-expanded','true');
+      focusPrompt(caret,scroll);
+      count();
+    };
+    at.onclick=()=>openMention();
+    $('collapsePrompt').onclick=$('promptDone').onclick=collapsePrompt;
+    dialog.oncancel=e=>{
+      e.preventDefault();
+      if (state.studio.mention.open) closeMention();
+      else collapsePrompt();
+    };
+    dialog.onclose=()=>{ if (!dialog.open) collapsePrompt(); };
+    dialog.onclick=e=>{
+      if (e.target!==dialog) return;
+      const r=dialog.getBoundingClientRect();
+      if (e.clientX<r.left || e.clientX>r.right || e.clientY<r.top || e.clientY>r.bottom) collapsePrompt();
+    };
+  }
+
   function initPromptEditor() {
     const editor = editorRoot();
     if (!editor) return;
+    bindPromptDialog(editor);
     editor.addEventListener('input', handleEditorInput);
     editor.addEventListener('keydown', handleEditorKeydown);
     editor.addEventListener('paste', (event) => {
@@ -2105,11 +2390,22 @@
     if (job.status === 'running' && MEDIA_STAGES.has(job.stage)) {
       return {refreshing_media:'重读中',waiting_media:'等待片源',requesting_media:'连接中',receiving_media:'下载中',checking_media:'校验中',downloading:'保存中'}[job.stage];
     }
+    if (job.status === 'running' && job.autoRetryOf && job.attempts>1 &&
+        ['retrying','preparing','uploading','sending'].includes(job.stage)) return '重提中';
+    if (job.status === 'running' && job.stage === 'composer_ready') return '待发送';
     if (job.status === 'running' && job.stage === 'verifying') return '核对中';
     if (job.status === 'running' && job.stage === 'confirming') return '查收中';
     if (job.status === 'running') return job.retrieving || job.stage === 'downloading' ? '取回中' : '生成中';
     if (job.status === 'queued') return '排队中';
-    if (job.status === 'failed') return job.quotaError ? '额度不足' : '失败';
+    if (job.status === 'failed') {
+      if (job.quotaError) return '额度不足';
+      const receipt=(job.error || '').replace(/\s/g,'');
+      if (/^生成失败[:：](?:服务端|服务器|服务)?(?:返回)?(?:HTTP)?500(?:[，,。.]|$)/i.test(receipt)) return '服务错误 · 500';
+      if (/^生成失败[:：](?:视频生成|生成|服务端|服务器|视频生成服务|服务|系统)(?:暂时)?繁忙/.test(receipt)) return '服务繁忙';
+      if (/^生成失败：视频模型安全检查(?:拦截|未通过)/.test(job.error || '')) return '安全检查未通过';
+      if (/^生成失败：(?:视频工具)?完整性检查(?:未通过|失败)/.test(job.error || '')) return '完整性检查未通过';
+      return '失败';
+    }
     if (job.status === 'canceled') return '已取消';
     return job.status || '';
   }
@@ -2322,7 +2618,7 @@
     recall.type='button';
     recall.dataset.action='recall';
     recall.dataset.jobId=first.id;
-    recall.title='将整组共用的提示词、素材和参数回填到工坊，保留当前并发设置';
+    recall.title='将整组共用的提示词、素材和参数回填到工坊，保留当前并发上限';
     recall.setAttribute('aria-label','回填任务组 '+number);
     recall.innerHTML=ICONS.recall;
     recall.append(document.createTextNode('回填'));
@@ -2873,6 +3169,8 @@
     traceKv(grid, '记录文件', state.history.files.find(f=>f.id===fileOf(job))?.name || '未命名文件');
     traceKv(grid, '任务编号', '#' + job.id.replace(/^j/,'') + ' · ' + job.id);
     traceKv(grid, '生成账号', job.accountEmail || '未分配');
+    traceKv(grid, '模型要求', job.promptFinal?.includes('最新视频模型') ? 'Muse 当前可用的最新视频模型' : '未指定版本');
+    traceKv(grid, '执行模型', '未核实（无任务级模型 ID）');
     traceKv(grid, '创建时间', formatDateTime(job.createdAt));
     traceKv(grid, '开始时间', formatDateTime(job.startedAt));
     traceKv(grid, '完成时间', formatDateTime(job.finishedAt));
@@ -3155,7 +3453,7 @@
     toast('已取消排队，记录已保留；可回填或重试', 'info');
   }
 
-  function retrieveJob(job) {
+  function retrieveJob(job, automatic = false) {
     if (job.status !== 'pending_download' || state.workers.has(job.id)) return;
     const account = state.accounts.find((item) => item.id === job.accountId);
     if (!account || !job.marker) {
@@ -3167,18 +3465,18 @@
       toast('原账号正在使用，请等账号空闲后重新取回', 'info');
       return;
     }
-    if (state.workers.size >= (Number(state.settings.concurrency) || 2)) {
+    if (!queueSnapshot().freeSlots) {
       toast('当前任务已达并发上限，请稍后重新取回', 'info');
       return;
     }
     state.jobsSelected.delete(job.id);
-    return startWorker(job, account, true);
+    return startWorker(job, account, true, automatic);
   }
 
   async function retryJob(jobId) {
     if (jobRequestedCount(findJob(jobId)) > 1) {
       await recallJob(jobId);
-      return toast('已回填旧版多视频任务，请选择并发账号数后发送', 'info');
+      return toast('已回填旧版多视频任务，请选择生成数量后发送', 'info');
     }
     const result = await window.museApp.retryJob(jobId);
     if (!result || !result.ok) {
@@ -3361,7 +3659,8 @@
       '如原文与参数或引用冲突，以【生成参数】和【素材引用】为准，原文仍须保留。直接执行，无需确认；无法执行时请返回具体原因。',
       '回执规则（只用于本次聊天，不得提交给视频模型）：只在实际状态变化时回复一行。不要复述提示词、素材、旧任务或升级建议。',
       `固定格式：【任务结果·${marker}】状态｜说明。必须保留本次编号，用实际状态替换“状态”，说明限 40 字，不能照抄格式示例。`,
-      '状态只选一项：生成中、已完成、额度不足、生成失败。已受理但未出片用“生成中”；实际出片才用“已完成”，并照常发送视频原件。只有明确提示视频额度耗尽才用“额度不足”，其他失败用“生成失败”并写明具体原因。不得猜测额度或恢复时间。',
+      '状态只选一项：生成中、已完成、额度不足、生成失败。已受理但未出片用“生成中”；实际出片才用“已完成”，并照常发送视频原件。只有明确提示视频额度耗尽才用“额度不足”，其他失败用“生成失败”并写明具体原因。失败时仅照录工具明确返回的原因；原因不明就写“未返回具体原因”。不得猜测审核、账号权限、额度或恢复时间。',
+      `成片归属：只在本次任务的完成消息中附上本次视频原件，同一条消息以【任务结果·${marker}】已完成｜开头。若能设置附件文件名，命名为 ${marker}.mp4。编号仅用于聊天回执和附件名，严禁写入画面、声音或模型输入。后续独立请求不得沿用本次编号。`,
       `【提交正文开始·${marker}】`,
       body,
       `【提交正文结束·${marker}】`,
@@ -3393,7 +3692,7 @@
       return;
     }
     const params = readStudioParams();
-    const n = selectedConcurrency();
+    const n = selectedCopies();
     if (!n) return toast('当前时长没有可用账号', 'info');
     const variants = jobVariants(promptOriginal,params,assets,n);
     if (variants.some(v => v.promptFinal.length > 60000)) {
@@ -3424,7 +3723,7 @@
     state.jobs.push(...result.jobs);
     renderJobs();
     renderStudioSummary();
-    toast(`已加入队列：${n} 个账号，各生成 1 条`, 'success', 2000);
+    toast(`已加入队列：本次生成 ${n} 条`, 'success', 2000);
     scheduleJobs();
   }
 
@@ -3448,7 +3747,7 @@
   function pickAccountForJob(job) {
     const busy = new Set();
     for (const worker of state.workers.values()) {
-      if (worker && !worker.finished) busy.add(worker.accountId);
+      if (worker && (!worker.finished || worker.manualPage)) busy.add(worker.accountId);
     }
     for (const task of state.loginTasks.values()) {
       if (task && !task.finished) busy.add(task.accountId);
@@ -3472,17 +3771,18 @@
 
   function scheduleJobs() {
     if (!state.info || !state.initialized || state.suppressScheduling) return;
-    const limit = Math.max(1, Math.min(4, Math.floor(Number(state.settings.concurrency) || 2)));
+    const limit = queueLimit();
     let active = 0;
     for (const worker of state.workers.values()) if (!worker.finished) active++;
     if (active >= limit) return;
     for (const old of state.jobs) {
       if (active >= limit) break;
-      if (!old.autoRetrieve || old.status !== 'pending_download' || state.workers.has(old.id)) continue;
+      if (!autoModeEnabled()) break;
+      if (!old.autoRetrieve || old.autoRetrieveUsed || old.turnIsolated || !old.marker || old.status !== 'pending_download' || state.workers.has(old.id)) continue;
       const original = state.accounts.find((a) => a.id === old.accountId && a.hasSession);
       if (!original || workerForAccount(original.id) || state.loginTasks.has(original.id) ||
           (state.webview && state.activeId === original.id)) continue;
-      startWorker(old, original, true);
+      startWorker(old, original, true, true);
       active++;
     }
     const queued = state.jobs
@@ -3515,10 +3815,17 @@
 
   function setWorkerStage(worker, stage, message, detail = '') {
     if (!worker || worker.finished) return;
+    if (stage==='turn_guard') {
+      const guarded=findJob(worker.jobId);
+      if (guarded) guarded.turnIsolated=true;
+    }
     if (stage === 'confirming') worker.awaitingResult = true;
     if (stage === 'waiting_more' || MEDIA_STAGES.has(stage)) worker.awaitingResult = false;
     if (worker.awaitingResult && ['locating','located','login'].includes(stage)) stage = 'confirming';
+    const lastStage = worker.stage;
     worker.stage = stage;
+    if (lastStage!==stage && (worker.retrieveOnly || MEDIA_STAGES.has(stage) !== MEDIA_STAGES.has(lastStage) ||
+        stage==='waiting_more' || lastStage==='waiting_more')) renderAccountList();
     if (message) worker.message = String(message).trim().slice(0, 500);
     if (worker.stateEl) worker.stateEl.textContent = worker.message || '处理中';
     const job = findJob(worker.jobId);
@@ -3637,6 +3944,10 @@
     wv.setAttribute('webpreferences', 'contextIsolation=yes, nodeIntegration=no, sandbox=yes, backgroundThrottling=no');
     wv.addEventListener('ipc-message', (event) => {
       if (event.target !== wv) return;
+      if (event.channel === 'worker:manual-chat') {
+        if (event.args?.[0]?.jobId===worker.jobId) worker.manualInteraction=true;
+        return;
+      }
       if (event.channel === 'worker:escape') {
         if (state.studio.focusedWorkerId === worker.jobId) returnToOverview();
         return;
@@ -3714,13 +4025,18 @@
       persistJobUpdate(job, { traceStage: 'background', traceText: active
         ? '后台画面已激活，正在监听当前任务' : '使用页面监听与定时复查' });
       if (worker.retrieveOnly) {
+        if (worker.autoRetrieve && !autoModeEnabled()) {
+          return finishWorkerCollection(worker,{message:'自动模式已关闭，尚未重新取回'});
+        }
         worker.wv.send('host:video-retrieve', {
           jobId: job.id,
           count: jobRequestedCount(job),
           endMarker: endMarkerForJob(job),
           params, saved,
           savedIndices: saved.map((item) => item.index),
+          isolated: job.turnIsolated ?? (job.trace || []).some(entry=>entry.stage==='turn_guard'),
           recheckUntil: worker.recheckUntil || 0,
+          autoMode: autoModeEnabled(),
         });
         setWorkerStage(worker, 'locating', '正在定位原视频，不会重新生成');
         return;
@@ -3728,6 +4044,8 @@
       worker.wv.send('host:video-start', {
         jobId: job.id,
         prompt: job.promptFinal,
+        autoMode: autoModeEnabled(),
+        retryOf: worker.retryOf || null,
         params,
         count: 1,
         assetCount: Array.isArray(job.assets) ? job.assets.length : 0,
@@ -3737,7 +4055,7 @@
       finishWorkerFailure(worker, '无法向生成页面发送任务', { stage: 'ui' });
       return;
     }
-    setWorkerStage(worker, 'preparing', '正在提交生成任务…');
+    setWorkerStage(worker, 'preparing', worker.retryOf ? '正在准备自动重提（1/1）' : '正在提交生成任务…');
   }
 
   async function handleWorkerTotp(worker, payload) {
@@ -3785,7 +4103,17 @@
   // irreversible before reloading, including late mode and login events.
   function recheckDelivery(worker, deadline, media = false) {
     if (!worker.videoStarted || worker.retrieveOnly || worker.finalizing || worker.finished || worker.aborted) return;
+    if (!autoModeEnabled() || worker.manualInteraction || findJob(worker.jobId)?.turnIsolated) {
+      worker.awaitingResult = !media;
+      return finishWorkerCollection(worker,{pendingDownload:true, message:'已停止自动查收，可手动重新取回'});
+    }
     worker.retrieveOnly = true;
+    worker.autoRetrieve = true;
+    const job = findJob(worker.jobId);
+    if (job) {
+      job.autoRetrieveUsed = true;
+      persistJobUpdate(job, {automatic:true,traceStage:'auto_read',traceText:'自动模式：只读复查原对话（1/1）'});
+    }
     worker.awaitingResult = !media;
     worker.recheckUntil = Math.min(Number(deadline) || Date.now(), Date.now() + 20 * 60 * 1000);
     if (media) setWorkerStage(worker, 'refreshing_media', '视频地址尚未就绪，正在重读原对话，不会重发');
@@ -3821,6 +4149,35 @@
     const message = (payload && payload.message) || 'Muse 没有返回视频';
     const modelLimited = !!(payload && payload.modelLimited);
     if (payload?.kind === 'unconfirmed') worker.awaitingResult = true;
+    if (payload?.retrySkipped && worker.retryOf) {
+      if (payload.retryChanged) {
+        worker.awaitingResult = true;
+        return finishWorkerCollection(worker, {retrySkipped:true, message:'原任务状态已变化，未补提'});
+      }
+      return finishWorkerFailure(worker, worker.retryOf.message + ' 本次未补提：' + message,
+        {confirmedFailure:true,stage:'generation',retrySkipped:true});
+    }
+    const job = findJob(worker.jobId);
+    if (autoModeEnabled() && payload?.retryable === true && payload.terminal && payload.kind === 'generation' &&
+        !worker.retrieveOnly && !worker.retryOf && !worker.manualInteraction && !worker.outputs.length &&
+        !worker.aborted && !worker.finished && !modelLimited && !payload.quota && job?.status === 'running' &&
+        !job.turnIsolated && !job.autoRetryOf && payload.endMarker === endMarkerForJob(job)) {
+      // Keep the same worker/slot/account. The store reserves the one allowed
+      // retry before any second send, without re-queuing the original request.
+      const result = await persistJobUpdate(job, {autoRetry: {marker:job.marker, accountId:worker.accountId, message}});
+      if (worker.finished || worker.aborted) return;
+      if (result?.ok && result.job?.autoRetryOf === job.marker) {
+        worker.retryOf = {endMarker:payload.endMarker,message};
+        updateJobFromServer(result.job);
+        if (!autoModeEnabled() || worker.manualInteraction) {
+          return finishWorkerFailure(worker, message, {confirmedFailure:true, stage:'generation', retrySkipped:true});
+        }
+        worker.finalizing = false;
+        worker.awaitingResult = false;
+        worker.videoStarted = false;
+        return startWorkerVideo(worker);
+      }
+    }
     // An explicit quota reply is a failed job, even during manual lookup.
     // finishWorkerFailure still preserves any verified partial output.
     if ((payload?.kind === 'quota' && payload.quota) ||
@@ -3988,7 +4345,7 @@
     if (pending) {
       const reason = worker.outputError?.message || payload.message || '已检测到视频卡片，尚未完整保存';
       const saved = outputs.length ? `已保存 ${outputs.length}/${requested} 个。` : '';
-      message = `${saved}${reason}。可重新取回，不会重新生成。`;
+      message = `${saved}${String(reason).replace(/[。.]+$/,'')}。可重新取回，不会重新生成。`;
     }
     const unconfirmed = pending && !outputs.length && !!worker.awaitingResult;
     const status = pending ? 'pending_download' : 'succeeded';
@@ -3998,6 +4355,8 @@
         id: job.id,
         status,
         unconfirmed,
+        retrySkipped: !!payload.retrySkipped,
+        autoRetrieve: pending && autoModeEnabled() && !worker.retrieveOnly && !worker.manualInteraction && !job.turnIsolated && !worker.aborted,
         outputs,
         message,
         modelLimited,
@@ -4018,7 +4377,7 @@
       const account = state.accounts.find(a=>a.id === worker.accountId);
       if (account) account.durationWarning = result.durationWarning;
     }
-    disposeWorker(worker);
+    disposeWorker(worker,true);
     if (!result?.ok) toast('任务记录未保存，请检查本地数据目录', 'warning');
     else if (result.job?.status === 'pending_download') toast(result.job.message, 'warning', 4500);
     else if (durationWarning(result.job)) toast(result.job.message +
@@ -4026,8 +4385,8 @@
     else if (outputs.some(o => o.exportError)) toast('视频已在工坊保存，但自动导出失败，请点“另存”。','warning',5500);
     else toast(
       outputs.length < requested
-        ? `部分完成：${outputs.length}/${requested} 个视频${modelLimited ? '（旧模型）' : ''}`
-        : `${job.id} 已取回 ${outputs.length} 个视频${modelLimited ? '（旧模型）' : ''}`,
+        ? `部分完成：${outputs.length}/${requested} 个视频${modelLimited ? '（时长受限）' : ''}`
+        : `${job.id} 已取回 ${outputs.length} 个视频${modelLimited ? '（时长受限）' : ''}`,
       outputs.length < requested || modelLimited ? 'warning' : 'success',
       3600
     );
@@ -4062,6 +4421,7 @@
           message: text,
           stage: options.stage || 'error',
           confirmedFailure: !!options.confirmedFailure,
+          retrySkipped: !!options.retrySkipped,
           quotaError: !!options.quota,
           modelLimited: !!options.modelLimited,
         });
@@ -4134,7 +4494,7 @@
     return true;
   }
 
-  function disposeWorker(worker) {
+  function disposeWorker(worker, preserveChat=false) {
     if (!worker) return;
     clearTimeout(worker.bootTimer);
     clearTimeout(worker.initTimer);
@@ -4142,6 +4502,20 @@
     worker.finished = true;
     try { worker.wv.send('host:cancel-video'); } catch {}
     try { worker.wv.send('host:cancel-login'); } catch {}
+    // Do not destroy the live DOM (including an unsent draft) under the user.
+    // The finished task no longer consumes a generation slot. Release the page
+    // as soon as the user leaves it, without moving the webview across parents.
+    if (preserveChat && worker.manualInteraction && state.studio.monitorOpen &&
+        state.studio.focusedWorkerId===worker.jobId) {
+      worker.manualPage=true;
+      worker.stage='manual';
+      worker.message='工坊查收结束，可继续对话 · Esc 退出';
+      updateWorkerMonitorUi();
+      renderAccountList();
+      renderStudioSummary();
+      renderJobs();
+      return;
+    }
     worker.layoutObserver?.disconnect();
     if (worker.tile && worker.tile.parentNode) worker.tile.parentNode.removeChild(worker.tile);
     state.workers.delete(worker.jobId);
@@ -4325,14 +4699,15 @@
     if (!state.loginBatch.total) state.loginBatch = { total: 0, done: 0, ok: 0, failed: 0 };
   }
 
-  function startWorker(job, account, retrieveOnly = false) {
+  function startWorker(job, account, retrieveOnly = false, automatic = false) {
     if (!job || !account || state.workers.has(job.id) || workerForAccount(account.id)) return;
     const now = Date.now();
     const awaitingResult = retrieveOnly && job.stage === 'unconfirmed';
     job.status = 'running';
     job.stage = awaitingResult ? 'confirming' : 'starting';
     job.retrieving = retrieveOnly;
-    const autoRetrieve = retrieveOnly && !!job.autoRetrieve;
+    const autoRetrieve = retrieveOnly && automatic;
+    if (autoRetrieve) job.autoRetrieveUsed = true;
     job.autoRetrieve = false;
     job.message = retrieveOnly ? '正在打开原账号取回视频…' : '正在启动账号…';
     job.accountId = account.id;
@@ -4387,7 +4762,7 @@
     const watchInit = () => {
       if (worker.finished || worker.modeSeen) return;
       worker.modeReloads++;
-      if (worker.modeReloads <= 2 && worker.wv) {
+      if (autoModeEnabled() && !worker.manualInteraction && worker.modeReloads <= 2 && worker.wv) {
         try { worker.wv.reload(); } catch {}
         worker.initTimer = setTimeout(watchInit, 30000);
       } else {
@@ -4401,8 +4776,8 @@
       message: job.message,
       accountId: account.id,
       accountEmail: account.email,
-      ...(retrieveOnly ? { retrieving: true } : { startedAt: now }),
-      traceText: retrieveOnly ? '在原账号重新取回视频，未提交新任务' : `分配账号 ${account.email}`,
+      ...(retrieveOnly ? { retrieving: true, automatic:autoRetrieve } : { startedAt: now }),
+      traceText: autoRetrieve ? '自动模式：在原账号只读查收一次，不重新生成' : retrieveOnly ? '在原账号重新取回视频，未提交新任务' : `分配账号 ${account.email}`,
       traceStage: retrieveOnly ? 'retrieve' : 'account',
     });
     window.museApp.touchAccount(account.id).catch(() => {});
@@ -4419,6 +4794,14 @@
   /* ------------------------------------------------------------ monitor board */
 
   function updateWorkerMonitorUi() {
+    for (const worker of state.workers.values()) {
+      if (worker.manualPage && (!state.studio.monitorOpen || state.studio.focusedWorkerId!==worker.jobId)) {
+        worker.manualPage=false;
+        disposeWorker(worker);
+        queueMicrotask(scheduleJobs);
+        return;
+      }
+    }
     const count = state.workers.size;
     let generating = 0;
     for (const worker of state.workers.values()) {
@@ -4523,6 +4906,7 @@
 
   async function setView(view, options = {}) {
     if (!['accounts','studio','library'].includes(view)) return;
+    if (view !== 'studio' && $('promptDialog').open) collapsePrompt();
     if (state.view === 'library') await assetLibrary.idle();
     if (state.studio.monitorOpen) closeMonitor(false);
     if (state.view === view && !options.force) return;
@@ -4559,11 +4943,10 @@
     state.settings.view = 'accounts';
     window.museApp.updateSettings({ view: 'accounts' }).catch(() => {});
     closeMention();
-    renderAll();
     const account = currentAccount();
     if (account && !workerForAccount(account.id)) {
       switchAccount(account.id, { silent: true, initial: false });
-    }
+    } else renderAll();
     scheduleJobs();
   }
 
@@ -4710,7 +5093,8 @@
       const loginTask = state.loginTasks.get(id);
       if (loginTask) finishLoginTask(loginTask, false, '账号已删除', { skipCount: true });
       const worker = workerForAccount(id);
-      if (worker) await finishWorkerFailure(worker, '账号已删除', { stage: 'account' });
+      if (worker?.manualPage) disposeWorker(worker);
+      else if (worker) await finishWorkerFailure(worker, '账号已删除', { stage: 'account' });
       if (wasActive) {
         if (state.webview) {
           try { state.webview.send('host:cancel-login'); } catch {}
@@ -4761,6 +5145,7 @@
     if (payload.settings) {
       state.settings = {
         autoLogin: payload.settings.autoLogin !== false,
+        autoMode: payload.settings.autoMode === true,
         view: payload.settings.view || state.settings.view || '',
         concurrency: Math.max(1, Math.min(4, Math.floor(Number(payload.settings.concurrency) || 2))),
         guideMutedOn: typeof payload.settings.guideMutedOn === 'string' ? payload.settings.guideMutedOn : '',
@@ -4783,7 +5168,7 @@
   let assetLibrary;
   function bindEvents() {
     assetLibrary=window.createAssetLibrary({
-      makeEl,formatBytes,toast,assetThumbSvg,
+      makeEl,formatBytes,toast,assetThumbSvg,useDragGrip,
       draft:()=>state.studio.assets,
       toStudio:()=>setView('studio'),
       preview:(items,index)=>openReferences(submittedReferences({assets:items}),index),
@@ -4917,15 +5302,18 @@
 
     $('clearAssetsBtn').addEventListener('click', () => {
       if (!state.studio.assets.length) return;
-      $('clearAssetsModal').classList.remove('hidden');
+      $('clearAssetsModal').showModal();
     });
-    $('cancelClearAssetsBtn').addEventListener('click', () => $('clearAssetsModal').classList.add('hidden'));
+    $('cancelClearAssetsBtn').addEventListener('click', () => $('clearAssetsModal').close());
     $('confirmClearAssetsBtn').addEventListener('click', () => {
-      $('clearAssetsModal').classList.add('hidden');
+      $('clearAssetsModal').close();
       clearStudioAssets();
     });
-    $('clearAssetsModal').addEventListener('mousedown', (event) => {
-      if (event.target === $('clearAssetsModal')) $('clearAssetsModal').classList.add('hidden');
+    $('clearAssetsModal').addEventListener('click', event => {
+      const dialog=event.currentTarget;
+      if (event.target!==dialog) return;
+      const r=dialog.getBoundingClientRect();
+      if (event.clientX<r.left || event.clientX>r.right || event.clientY<r.top || event.clientY>r.bottom) dialog.close();
     });
 
     $('assetFileInput').addEventListener('change', () => {
@@ -4935,7 +5323,7 @@
       if (files.length) queueStudioFiles(files);
     });
 
-    const panel = $('composerPanel');
+    const dropPanels = [$('composerPanel'),$('promptDialog')];
     const dragHasFiles = (event) => {
       const transfer = event && event.dataTransfer;
       if (!transfer || !transfer.types) return false;
@@ -4945,12 +5333,13 @@
     const clearDragHighlight = () => {
       if (dragHighlightTimer) clearTimeout(dragHighlightTimer);
       dragHighlightTimer = null;
-      panel.classList.remove('drag-over');
-      panel.querySelector('.replace-target')?.classList.remove('replace-target');
+      for (const panel of dropPanels) panel.classList.remove('drag-over');
+      $('assetStrip').querySelector('.replace-target')?.classList.remove('replace-target');
     };
     const touchDragHighlight = event => {
       if (state.studio.draggingAssetId) return;
       const target = event.target.closest('.asset-card');
+      const panel=event.currentTarget;
       const last = panel.querySelector('.replace-target');
       if (last!==target) last?.classList.remove('replace-target');
       target?.classList.add('replace-target');
@@ -4958,31 +5347,33 @@
       if (dragHighlightTimer) clearTimeout(dragHighlightTimer);
       dragHighlightTimer = setTimeout(clearDragHighlight,450);
     };
-    panel.addEventListener('dragenter', (event) => {
-      if (!dragHasFiles(event) || state.studio.draggingAssetId) return;
-      event.preventDefault();
-      touchDragHighlight(event);
-    });
-    panel.addEventListener('dragover', (event) => {
-      if (!dragHasFiles(event) || state.studio.draggingAssetId) return;
-      event.preventDefault();
-      try { event.dataTransfer.dropEffect = 'copy'; } catch {}
-      touchDragHighlight(event);
-    });
-    panel.addEventListener('dragleave', () => {
-      if (state.studio.draggingAssetId) return;
-      if (dragHighlightTimer) clearTimeout(dragHighlightTimer);
-      dragHighlightTimer = setTimeout(clearDragHighlight,220);
+    for (const panel of dropPanels) {
+      panel.addEventListener('dragenter', (event) => {
+        if (!dragHasFiles(event) || state.studio.draggingAssetId) return;
+        event.preventDefault();
+        touchDragHighlight(event);
       });
-    panel.addEventListener('drop', (event) => {
-      if (state.studio.draggingAssetId) return;
-      if (!dragHasFiles(event)) return;
-      event.preventDefault();
-      clearDragHighlight();
-      const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
-      const target = event.target.closest('.asset-card');
-      if (files.length) queueStudioFiles(files,target?.dataset.assetId);
-    });
+      panel.addEventListener('dragover', (event) => {
+        if (!dragHasFiles(event) || state.studio.draggingAssetId) return;
+        event.preventDefault();
+        try { event.dataTransfer.dropEffect = 'copy'; } catch {}
+        touchDragHighlight(event);
+      });
+      panel.addEventListener('dragleave', () => {
+        if (state.studio.draggingAssetId) return;
+        if (dragHighlightTimer) clearTimeout(dragHighlightTimer);
+        dragHighlightTimer = setTimeout(clearDragHighlight,220);
+      });
+      panel.addEventListener('drop', (event) => {
+        if (state.studio.draggingAssetId) return;
+        if (!dragHasFiles(event)) return;
+        event.preventDefault();
+        clearDragHighlight();
+        const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
+        const target = event.target.closest('.asset-card');
+        if (files.length) queueStudioFiles(files,target?.dataset.assetId);
+      });
+    }
     window.addEventListener('dragover', (event) => {
       if (dragHasFiles(event)) event.preventDefault();
     });
@@ -5007,17 +5398,9 @@
     bindAgentPanel();
     $('openMonitorBtn').addEventListener('click', () => openMonitor(null, { user: true }));
     $('closeMonitorBtn').addEventListener('click', () => closeMonitor(true));
-    $('concurrencySelect').addEventListener('change', async () => {
-      const max = Math.max(1, Math.min(4, effectiveAccountCount()));
-      const value = Math.max(1, Math.min(max, Math.floor(Number($('concurrencySelect').value) || 1)));
-      state.settings.concurrency = value;
-      renderSettings();
-      try {
-        await window.museApp.updateSettings({ concurrency: value });
-      } catch {}
-      scheduleJobs();
-      renderStudioSummary();
-    });
+    $('copiesSelect').addEventListener('change', renderStudioSummary);
+    bindQueueLimit();
+    bindAutoMode();
     window.addEventListener('resize', () => {
       if (state.studio.monitorOpen) layoutWorkerTiles();
     });
@@ -5138,7 +5521,7 @@
     $('navHome').addEventListener('click', () => navigateWebview('home'));
 
     document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || $('quotaDialog').open || $('historyDialog').open || $('unlinkDialog').open || $('libraryDialog').open || $('referenceDialog').open || $('agentDialog').open || $('saveDialog').open || $('morePanel').matches(':popover-open')) return;
+      if (event.key !== 'Escape' || $('promptDialog').open || $('clearAssetsModal').open || $('quotaDialog').open || $('historyDialog').open || $('unlinkDialog').open || $('libraryDialog').open || $('referenceDialog').open || $('agentDialog').open || $('saveDialog').open || $('morePanel').matches(':popover-open')) return;
       if (openUiSelectRoot) {
         closeUiSelect(openUiSelectRoot, true);
         return;
@@ -5157,10 +5540,6 @@
       }
       if (!$('traceModal').classList.contains('hidden')) {
         closeTraceModal();
-        return;
-      }
-      if (!$('clearAssetsModal').classList.contains('hidden')) {
-        $('clearAssetsModal').classList.add('hidden');
         return;
       }
       if (!$('cleanJobsModal').classList.contains('hidden')) {
@@ -5198,7 +5577,7 @@
     },
     {
       title: '写提示词并发送',
-      text: '输入画面描述，@ 引用素材。并发选几就使用几个不同账号，每个账号只生成一条。',
+      text: '生成数量只影响本次提交。要同时做四条不同视频，右上角填并发上限 4，生成数量选 1，依次发送四次。',
       target: '#promptEditor',
       view: 'studio',
       prefer: 'top',
@@ -5813,6 +6192,15 @@
     refresh();
   }
 
+  // CLI work is admitted as a whole, never queued just to wait for capacity.
+  // The router serializes mutations; check again here after any asset imports.
+  function agentLimit(requested, queue = queueSnapshot()) {
+    if (requested <= queue.freeSlots) return null;
+    const activeCount=queue.activeJobs.length;
+    const reason=`超出并发上限：当前上限 ${queue.concurrency}，运行中 ${activeCount}，剩余 ${queue.freeSlots}，本次需要 ${requested} 个名额。未提交、未排队。`;
+    return {concurrencyError:{...queue,activeCount,requested,reason}};
+  }
+
   async function handleAgentCommand(command, p) {
     const requireState=(ok,message)=>{if(!ok) throw new Error(message);};
     const eligible=duration=>state.accounts.filter(a=>accountBaseEligible(a)&&(!a.modelLimited||duration<=10));
@@ -5830,12 +6218,13 @@
       case 'status':
         return {view:state.view,accounts:state.accounts.length,available:eligible(30).length,
           availableShort:eligible(4).length,idle:eligible(30).filter(a=>!busy(a)).length,
-          concurrency:state.settings.concurrency,activeJobs:Array.from(state.workers.keys())};
+          ...queueSnapshot()};
+      case 'queue limit': return queueSnapshot();
       case 'refresh': {
         const response=await window.museApp.listAccounts();
         requireState(response.ok,'读取账号失败');
         applyList(response);renderAll();scheduleJobs();
-        return {updated:true};
+        return {updated:true,...queueSnapshot()};
       }
       case 'accounts mark-quota': return setQuotaFlag(p.id,true);
       case 'accounts clear-quota': return setQuotaFlag(p.id,false);
@@ -5874,12 +6263,17 @@
       case 'submit': {
         const {assets,params,prompt,count,requestId,requestHash}=p;
         const pool=eligible(params.duration);
-        const usable=pool.filter(a=>!state.webview || a.id!==state.activeId);
-        const reason=state.studio.submitting ? '编辑器正在提交，请稍后重试' :
+        const queue=queueSnapshot(), denied=agentLimit(count,queue);
+        const idle=pool.filter(a=>!busy(a)).length;
+        const reason=denied?.concurrencyError.reason || (
+          state.studio.submitting || state.suppressScheduling ? '工坊正在处理其他操作，未提交，请稍后重试' :
           pool.length<count ? '当前时长的可用账号不足，请查看 accounts list' :
-          usable.length<count ? '需要的账号正在手动浏览。请等待原账号空闲后再操作。' : '';
-        if(command==='preview') return {eligible:pool.length,canQueue:!reason,reason,concurrency:state.settings.concurrency,
+          idle<count ? `当前时长仅 ${idle} 个账号空闲，需要 ${count} 个。其余账号正在运行任务、登录或手动浏览。未提交、未排队。` : '');
+        if(command==='preview') return {eligible:pool.length,idle,canQueue:!reason,reason,...queue,
+          ...(denied ? {reasonCode:'CONCURRENCY_LIMIT'} : {}),
+          durationConcurrency:Math.min(queue.concurrency,pool.length),
           instruction:buildHighestInstruction(prompt,params,assets,'m-preview')};
+        if(denied) return denied;
         requireState(!reason,reason);
         if(command==='preflight') return {canQueue:true};
         const variants=jobVariants(prompt,params,assets,count);
@@ -5926,16 +6320,24 @@
         await cancelJob(id);
         requireState(findJob(id)?.status==='canceled','任务已结束或正在收尾，未取消');
         break;
-      case 'jobs retry':
+      case 'jobs retry': {
         requireState(['failed','canceled'].includes(job.status)&&jobRequestedCount(job)===1,'只能重试已失败或取消的单视频任务');
+        const denied=agentLimit(1);
+        if (denied) return denied;
+        requireState(pickAccountForJob(job),'当前没有符合重试条件的空闲账号，未重新提交');
         await retryJob(id);
         requireState(['queued','running','succeeded'].includes(findJob(id)?.status),'重试失败');
         break;
-      case 'jobs retrieve':
+      }
+      case 'jobs retrieve': {
         requireState(job.status==='pending_download','只有待取回任务可重新取回');
+        const denied=agentLimit(1);
+        if (denied) return denied;
         // Acknowledge the durable transition before a CLI waiter reads the job.
-        requireState((await retrieveJob(job))?.ok,'原账号不可用、正忙或已达到并发上限');
+        if (p.automatic) requireState(autoModeEnabled() && !job.turnIsolated && !job.autoRetrieveUsed,'已停止自动查收，可手动重新取回');
+        requireState((await retrieveJob(job, p.automatic===true))?.ok,'原账号不可用或正忙');
         break;
+      }
       case 'jobs delete': {
         requireState(selectableJob(job)&&!state.workers.has(id),'不能清理活动任务');
         const result=await window.museApp.deleteJobs([id]);
@@ -5943,7 +6345,7 @@
         if(state.currentTraceJobId===id) closeTraceModal();
         if(state.currentVideo?.jobId===id) closeVideoModal();
         state.jobs=state.jobs.filter(j=>j.id!==id);
-        state.jobsSelected.delete(id);renderJobs();break;
+        state.jobsSelected.delete(id);renderAccountList();renderJobs();break;
       }
       case 'jobs recall':
         await recallJob(id);
@@ -6000,7 +6402,7 @@
     }
     // Historical misdownloads get one read-only recovery pass. Do not open
     // the manual account page alongside the recovery worker on startup.
-    const savedView = state.info.agentLaunch || state.jobs.some(j => j.autoRetrieve && j.status === 'pending_download')
+    const savedView = state.info.agentLaunch || state.settings.autoMode && state.jobs.some(j => j.autoRetrieve && j.status === 'pending_download')
       ? 'studio' : state.settings.view;
     state.view = ['accounts','studio','library'].includes(savedView)
       ? savedView

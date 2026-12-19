@@ -2,7 +2,7 @@
 
 // The shared picker and management page own only view state. The main process owns all references,
 // collection membership and order. Reusing a reference never imports a copy.
-window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,draft,preview,attach,toStudio}) {
+window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,useDragGrip,draft,preview,attach,toStudio}) {
   const $=id=>document.getElementById(id);
   const picker=$('libraryDialog'), manager=$('libraryView'), grid=$('libGrid'), scroll=$('libScroll');
   const search=$('libSearch'), upload=$('libUploadInput'), unlink=$('unlinkDialog');
@@ -168,6 +168,7 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,dra
     pick.ondragstart=e=>{
       dragged=id;e.dataTransfer.effectAllowed='move';
       e.dataTransfer.setData('application/x-muse-library-id',id);
+      useDragGrip(e);
       tile.classList.add('dragging');
     };
     const side=e=>{

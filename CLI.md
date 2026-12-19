@@ -1,4 +1,4 @@
-# MuseSwitcher 1.2.8 · 本地 Agent 接口
+# MuseSwitcher 1.2.13 · 本地 Agent 接口
 
 ### 手动标记视频额度
 
@@ -87,7 +87,8 @@ Agent 只使用 `muse.exe` 的 JSON 和返回文件。不要使用 Computer Use�
 .\muse.exe jobs result j0032 --directory . --preview --timeout 1800
 ```
 
-- `jobs result` 会等待原任务，遇到待取回只在原账号重新查收一次。可加 `--group` 处理同组任务。已保存则直接校验，不打开播放器。未成功时读取 `data.jobs`、`error.code`、`jobs trace ID`，不要改用桌面操作。
+- `settings get` 返回 `autoMode`（默认 `false`）。开关在视频工坊右上角，由用户控制；它也适用于 CLI 的生成任务。开启后，仅明确失败且符合临时故障条件的原任务可由客户端补提一次，可能消耗额度。Agent 不应重复提交。关闭时需手动查收可显式调用 `jobs retrieve ID`。
+- `jobs result` 会等待原任务，默认不触发重新取回。仅桌面端开启自动模式后，才对待取回任务在原账号只读复查一次。可加 `--group` 处理同组任务。已保存则直接校验，不打开播放器。未成功时读取 `data.jobs`、`error.code`、`jobs trace ID`，不要改用桌面操作。
 - `data.jobs[].outputs[]` 包含 `resultPath`、`verified`、`sha256`、`width`、`height`、`duration`（实测秒数）。校验比对保存时记录的大小和 SHA-256；内容变更报 `INTEGRITY_ERROR`。历史视频无原始摘要时 `verified:false`，不能宣称已验证。文件校验不能判断画面语义。
 - 可选 `--directory DIR` 导出到指定目录，`--preview` 需与之同用，直接从原片中点解码 JPEG，路径为 `previewPath`。已存在相同内容时复用，不同内容报 `ALREADY_EXISTS`，不覆盖。预览失败仍保留视频，检查返回的 `data.jobs[].outputs`。
 - **时长异常不是生成失败。** 仅在原任务标记、视频轨道、画幅和去重校验通过时接收原片。偏差超过 0.5 秒与要求时长的 3.5% 二者中的较大值，保留 `status:"succeeded"`，同时标记 `stage:"duration_mismatch"`、`qualityStatus:"warning"`。等待/查收成功退出码仍为 0。读取 `data.warnings[]` 和各任务的 `warnings[]`；`DURATION_MISMATCH` 包含 `index`、`expectedDuration`、`actualDuration`、`message`。必须随视频一同告知异常，不自动重试或裁切。用 `jobs list --status warning` 筛选。
@@ -103,7 +104,7 @@ $m = (Resolve-Path '.\muse.exe').Path
 & $m submit --prompt '海上日出，固定镜头' --duration 4 --dry-run
 ```
 
-`--dry-run` 不排队、不导入新素材、不生成视频。`canQueue` 表示当前账号条件允许提交，排队并不等于立即运行。真实提交示例（会消耗生成额度）：
+`--dry-run` 不排队、不导入新素材、不生成视频。`canQueue` 表示当前能否整组接收，不预留名额。为 false 时请读取 `reason`，超限时 `reasonCode` 为 `CONCURRENCY_LIMIT`。正式提交会再次检查。真实提交示例（会消耗生成额度）：
 
 ```powershell
 $r = & $m submit --prompt '海上日出，固定镜头' --duration 4 --ratio 16:9 --request-id project-01-shot-001 | ConvertFrom-Json
@@ -160,13 +161,21 @@ def muse(exe, request):
 | 账号 | `accounts import --file accounts.txt --yes`（沿用桌面格式）、`accounts switch ID`、`accounts login ID`、`accounts relogin ID --yes`、`accounts logout ID --yes`、`accounts delete ID --yes` |
 | 素材 | `assets add --asset A.png --asset B.mp4`、`assets list --type image --limit 20 --offset 0`；生成时可用 `--asset-id ID` 复用 |
 | 草稿 | `draft get`、`draft set --prompt "海上日出" --duration 4 --yes`、`submit --draft --dry-run`、`draft clear --yes` |
-| 调度 | `settings set --concurrency 2`、`settings set --auto-login off` |
+| 设置 | `settings get`（含只读并发上限）、`settings set --auto-login off` |
 | 任务 | `jobs result j0001 --directory . --preview`、`jobs list --status running`、`jobs show j0001 --group`、`jobs trace j0001`、`jobs monitor j0001`、`jobs locate j0001` |
 | 状态控制 | `jobs cancel j0001`、`jobs retrieve j0001 --wait`、`jobs retry j0001 --yes`、`jobs recall j0001 --yes` |
 | 文件 | `jobs play j0001`、`jobs export j0001 --directory D:\输出 --index 1`、`jobs delete j0001 --yes`（清理历史和内部视频，不删除已导出的副本） |
 | 保存设置 | `save get`、`save preview --folder "项目_{组号}" --name "镜头_{序号}"`、`save set --directory D:\输出 --mode group --folder "项目_{组号}" --name "镜头_{序号}"`、`save set --mode flat`、`save set --reset` |
 
 - 默认 16:9、30 秒、单条；字幕及 BGM 关，人物语言自动。`--duration` 4–30 秒，`--ratio` 可取 21:9、16:9、4:3、1:1、3:4、9:16。`--subtitles on/off`、`--bgm on/off`，`--language 自动`、`--language 日语` 或 `--language off`。`--prompt-file` 保留 UTF-8 文本换行；上限 16000 字符。
+- 工坊和所有本地 Agent 共用并发名额。上限仅能在视频工坊右上角修改；CLI 和 JSON 写入均返回 `READ_ONLY_SETTING`（退出码 2）。设置改变不取消在途任务。
+- 若 `--count` 超出剩余名额，CLI 整组拒绝，`exit=4`，不会创建任务、排队或拆单。重试及重新取回各需一个名额。已成功受理的相同 `request-id` 和相同参数仍会返回原任务，不消耗额外名额。以 `error.code` 为准，无需解析中文。例：上限 2，工坊已占 1，CLI 再提交 2 条：
+
+```json
+{"ok":false,"exit":4,"error":{"code":"CONCURRENCY_LIMIT","message":"超出并发上限：当前上限 2，运行中 1，剩余 1，本次需要 2 个名额。未提交、未排队。"},"data":{"concurrency":2,"configuredConcurrency":2,"activeJobs":["j0001"],"freeSlots":1,"activeCount":1,"requested":2,"reason":"超出并发上限：当前上限 2，运行中 1，剩余 1，本次需要 2 个名额。未提交、未排队。"}}
+```
+
+- `settings get`、`settings set` 和 `status` 返回 `configuredConcurrency`（保存的上限）和 `concurrency`（当前队列上限）。`status` 与 `submit --dry-run` 还返回 `activeJobs`（共用队列的在途任务 ID）和 `freeSlots`（剩余并发位，不保证有符合条件的空闲账号）。预览的 `durationConcurrency` 还受指定时长适用的账号数限制。没有可生成账号时，仍保留取回旧任务的并发位。
 - 每条任务始终生成一个视频。`--count 1..4` 是同组独立任务数，不修改调度并发上限。并发不超过账号可用数，同一账号一次只运行一个视频。账号页手动占用需要的账号时，待原账号空闲后再处理，不要用桌面自动化改变用户当前页面。`status.available` 为可接 30 秒的账号数，`availableShort` 包含只支持短视频的账号数。
 - 每类素材分别编号 `@图片1`、`@视频1`、`@音频1`，已有素材 ID 先于新文件。同类按传入顺序；上限 20 张图片、5 个视频、5 个音频。普通提交不覆盖草稿。草稿替换、回填会覆盖编辑器内容。预览的任务编号仅占位。
 - 目录请使用工坊数据目录以外已存在的本地可写目录。`group` 每次提交单独建文件夹，`flat` 平铺。命名标签：{日期}、{时间}、{组号}、{编号}、{序号}、{画幅}、{时长}。自定义保存设置只影响新的任务。

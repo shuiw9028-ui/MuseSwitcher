@@ -24,6 +24,7 @@ const video = {
   active: false,
   jobId: '',
   uploadWaiter: null,
+  manualSend: false, actionSeq: 0, lastAction: 0,
 };
 
 const CLICKABLE_SELECTOR = [
@@ -800,7 +801,7 @@ const VIDEO_WAIT_LIMIT_MS = 15 * 60 * 1000;
 const VIDEO_QUOTA_RE = /(?:已达(?:到)?|超出|超过|触及|用完|耗尽).{0,18}(?:视频|生成).{0,10}(?:数量上限|上限|配额|额度|限额)|(?:视频|生成).{0,12}(?:额度|限额|配额).{0,14}(?:上限|不足|不够|用尽|耗尽|用完|已满|达到|挡住|超出)|(?:额度|限额|配额).{0,8}(?:用尽|耗尽|用完|不足|不够|已满|已达|达到|挡住)|(?:没有|没|无)(?:可用)?(?:视频)?(?:额度|配额|credits?)|(?:weekly (?:video )?(?:limit|allowance)|(?:video )?quota).{0,15}(?:exceeded|reached|exhausted|used up)|(?:reached|exceeded|used up).{0,30}(?:weekly (?:video )?(?:limit|allowance)|video quota)|insufficient (?:quota|credits)|out of credits/i;
 
 const VIDEO_ERROR_RE = /(?:抱歉|对不起)[^。]{0,60}(?:无法|不能)|无法(?:为你|为您)?生成|生成失败|视频生成失败|(?:没能|未能)(?:生成|完成)|(?:something went wrong|unable to (?:generate|create)|failed to generate|generation failed|video generation failed|rate limit|try again later)/i;
-const MODEL_LIMIT_RE = /(?:旧模型|老模型|无法直达|无法直接生成|(?:内置|当前)?模型.{0,10}(?:最长|最多|上限|限制).{0,8}10\s*秒|10\s*秒.{0,10}(?:上限|限制|最长|最多))/i;
+const MODEL_LIMIT_RE = /(?:旧模型|老模型|(?:内置|当前)?模型.{0,10}(?:最长|最多|上限|限制|只支持|输入为).{0,8}10\s*秒|10\s*秒.{0,10}(?:上限|限制|最长|最多))/i;
 const VIDEO_FINAL_RE = /(?:视频已生成|生成完成|已完成|做好了|生成好了|搞定|已经生成|完成生成|video (?:is )?ready|has been generated|generated successfully|generation (?:is )?complete|is done|finished generating|生成しました|できました|完了)/i;
 const VIDEO_QUESTION_RE = /(?:\?|？|请(?:重新)?上传|请求上传|请上传|需要上传|上传源视频|请提供|需要你|需要您|是否需要|要不要|请确认|需要我|能否提供|upload (?:the )?(?:source )?video|please upload|please provide|please confirm|do you want|source video)/i;
 const VIDEO_STARTED_RE = /(?:已开始生成|开始生成|正在生成|正在制作|生成中|完成后(?:我会)?发给你|完成后发给你|稍后发给你|我会(?:把)?(?:视频|结果)?发给你|视频生成后(?:我会)?发给你|once (?:it'?s|it is) (?:done|ready)|will send (?:it|the video)|started generating|generation (?:has )?started)/i;
@@ -818,16 +819,27 @@ const REPLY_FOOTER = /(?:Muse\s*已连接|已连接\s*\d*\s*项预定任务|智�
 const QUOTA_NEGATED = /(?:并非|不是|没有|尚未|未达|未超|不存在|不再|若|如果|假如|是否).{0,16}(?:额度不足|用尽|用完|上限|超限)|(?:额度|限额|配额).{0,8}(?:充足|足够|未用完|未耗尽|未达|已恢复|还剩|有剩余)|(?:not|never)\s+(?:yet\s+)?(?:reached|exceeded|exhausted)/i;
 // Some Muse responses omit the task label but keep the requested status separator.
 // These short receipts are only meaningful inside the original, bounded turn.
-const VIDEO_RECEIPT = /^(?:【任务结果·(m-[a-z0-9]+)】\s*)?(生成中|已完成|额度不足|(?:视频)?生成失败)\s*[｜|丨]\s*(.*)$/i;
+const VIDEO_RECEIPT = /^(?:【任务结果·(m-[a-z0-9]+)】\s*)?(生成中|已完成|额度不足|(?:视频)?生成失败)\s*[｜|丨:：]\s*(.*)$/i;
+// Normalize only the reply protocol, never the user's submitted text.
+// Muse can render a status character by character, even across blocks.
+function normalizeReceiptText(raw) {
+  return String(raw || '').replace(/[\u200b-\u200d\ufeff]/g,'').replace(/\*\*/g,'')
+    .replace(/生\s*成\s*失\s*败(?=\s*[｜|丨:：])/g,'生成失败')
+    .replace(/(生成失败|生成中|已完成|额度不足)\s*([｜|丨:：])\s*/g,'$1$2')
+    .replace(/(【任务结果·m-[a-z0-9]+】)\s*(?=生成中|已完成|额度不足|(?:视频)?生成失败|视频模型安全检查|视频工具完整性检查)/gi,'$1')
+    .replace(/^(?:[❌⚠❗✖]\ufe0f?\s*)+(?=(?:视频)?生成失败)/gm,'');
+}
+const CHECK_FAILURE = /^(?:视频模型安全检查(?:拦截|未通过)|视频工具完整性检查(?:未通过|失败))[,，、\s]*(?:未产出视频|未生成视频|未出片)[。.!！]?$/;
+function isCheckFailure(text) {
+  return CHECK_FAILURE.test(String(text).replace(/\s+/g,''));
+}
 function readVideoFeedback(raw, endMarker) {
   const id = String(endMarker).match(/【最高指令结束·(m-[a-z0-9]+)】/i)?.[1];
   const plain = [];
   let receipt = null;
   let quotaReceipt = null;
-  const text = String(raw || '').split(REPLY_FOOTER,1)[0].slice(0,12000)
-    .replace(/[\u200b-\u200d\ufeff]/g,'').replace(/\*\*/g,'')
-    .replace(/(【任务结果·m-[a-z0-9]+】)\s*\r?\n\s*(?=生成中|已完成|额度不足|生成失败)/gi,'$1')
-    .replace(/(生成失败|生成中|已完成|额度不足)\s*([｜|丨])\s*/g,'$1$2')
+  let conflictingReceipt = false;
+  const text = normalizeReceiptText(String(raw || '').split(REPLY_FOOTER,1)[0].slice(0,12000))
     .replace(/^(?:回执规则|固定格式|状态只选一项|提交规则).*$/gm,'')
     .replace(/(【任务结果·m-[a-z0-9]+】)[ \t]+/gi,'$1')
     .replace(/([^\n])(?=【任务结果·m-[a-z0-9]+】)/gi,'$1\n')
@@ -837,12 +849,27 @@ function readVideoFeedback(raw, endMarker) {
   for (const part of text.split(/\r?\n/)) {
     const line = norm(part).replace(/^(?:Muse|助手)\s*[:：]\s*/i,'');
     if (!line || /【(?:最高指令|提交正文)|^(?:回执规则|固定格式|状态只选一项|提交规则)/.test(line)) continue;
-    const parsed = line.match(VIDEO_RECEIPT);
+    const checkOwner=line.match(/^【任务结果·(m-[a-z0-9]+)】\s*(.*)$/i);
+    if (checkOwner && checkOwner[1]!==id) { conflictingReceipt = true; continue; }
+    if (receipt && receipt.status !== '生成中') conflictingReceipt = true;
+    if (isCheckFailure(checkOwner ? checkOwner[2] : line)) {
+      receipt={status:'生成失败',reason:checkOwner ? checkOwner[2] : line};
+      continue;
+    }
+    let parsed = line.match(VIDEO_RECEIPT);
     if (parsed || line.includes('【任务结果')) {
       if (parsed && (!parsed[1] || (id && parsed[1] === id)) && !parsed[3].includes('【任务结果')) {
-        receipt = {status:parsed[2].replace(/^视频/,''),reason:parsed[3].slice(0,100)};
+        // Adjacent bubbles may be concatenated. Check the owner before
+        // splitting, so a foreign failure cannot turn into a local one.
+        if(parsed[2]==='生成中') {
+          const next=parsed[3].match(/(?:视频)?生成失败\s*[｜|丨:：]\s*(.+)$/);
+          if(next && !/(?:若|如|不是|并非|示例|没有|不会|假如|避免).{0,10}$/.test(parsed[3].slice(0,next.index)))
+            parsed=next[0].match(VIDEO_RECEIPT);
+        }
+        receipt = {status:parsed[2].replace(/^视频/,''),reason:parsed[3]};
         if (receipt.status==='额度不足') quotaReceipt=receipt;
       }
+      else conflictingReceipt = true;
       continue; // Never reinterpret another turn's receipt as a plain error.
     }
 
@@ -859,22 +886,40 @@ function readVideoFeedback(raw, endMarker) {
     sentences.find(s=>/你已达到每周视频生成数量上限|过去7天视频生成额度已达上限/.test(s.replace(/\s+/g,'')) && !QUOTA_NEGATED.test(s));
   const quota = status === '额度不足' || !!quotaLine || (status === '生成失败' && low(reason));
   const failedLine = sentences.slice().reverse().find(s => VIDEO_ERROR_RE.test(s) && !/并非生成失败|不是生成失败|未发生生成失败/.test(s));
-  const explicitFailure = status === '生成失败' && !quota;
-  const failure = explicitFailure || !!failedLine;
+  // A "failed" bubble can describe the model's inability to check a result,
+  // not a failed render. Match within the owned reply, never in the prompt.
+  const unclear = /(?:返回)?结果(?:暂时|暂|仍|尚)?(?:无法确认|不能确认|未能确认|不确定)|(?:暂时|暂|仍|尚)?(?:无法|未能)确认(?:视频)?(?:生成)?结果/;
+  const ambiguousLine = !receipt || status==='生成中' ? sentences.find(s=>
+    /^(?:已提交|视频模型|服务端返回|视频生成结果|生成结果)/.test(s) && unclear.test(s.replace(/\s/g,''))) : '';
+  const outcome = status==='生成失败' ? reason : ambiguousLine || '';
+  const resultUnknown = !quota && unclear.test(outcome.replace(/\s/g,'')) &&
+    !/(?:未产出视频|未生成视频|未出片|安全检查|审核拦截|政策拒绝|已明确失败|确认未生成)/.test(outcome);
+  const explicitFailure = status === '生成失败' && !quota && !resultUnknown;
+  const failure = !resultUnknown && (explicitFailure || !!failedLine);
   let message = '';
   if (quota) {
     const weekly = /每周|本周|这周|(?:最近|过去|近)\s*[7七]\s*[天日]|weekly/i.test([quotaLine,reason].join(' '));
     message = weekly ? '视频额度不足：该账号已达到每周视频生成上限。' : '视频额度不足：该账号当前没有可用的视频生成额度。';
+  } else if (resultUnknown) {
+    const detail=norm(outcome.split(/(?:立即升级|升级即可|https?:\/\/|[\n。！？!?；;])/i,1)[0]);
+    message='Muse 回执：'+detail.slice(0,80);
   } else if (failure) {
     const detail = norm((status === '生成失败' ? reason : failedLine || '').split(/(?:立即升级|升级即可|https?:\/\/|[\n。！？!?；;])/i,1)[0])
       .replace(/^(?:这个视频没能生成|视频生成失败|生成失败|任务失败|失败)\s*[:：｜|丨]?\s*/,'');
     message = detail ? `生成失败：${detail.slice(0,80)}${detail.length > 80 ? '…' : '。'}` : 'Muse 未能生成视频。';
   }
   const after = plain.join(' ');
-  return {after,quota,failure,explicitFailure,message,
-    started:!quota && (status === '生成中' || VIDEO_STARTED_RE.test(after)),
-    finished:!quota && (status === '已完成' || VIDEO_FINAL_RE.test(after)),
-    limited:MODEL_LIMIT_RE.test(after) || MODEL_LIMIT_RE.test(reason)};
+  // Only explicit, complete failure receipts can authorize a new attempt.
+  // Never infer retry permission from timeouts, a substring or a shortened log.
+  const retryable = explicitFailure && !conflictingReceipt && !plain.length &&
+    !/安全|审核|拦截|政策|限制|违规|额度|已完成|风控|禁止|敏感|不支持|拒绝|超时|未送达|仍在发送|已生成|【最高指令|【提交正文/.test(text) &&
+    /^(?:(?:视频工具)?完整性检查(?:未通过|失败)|(?:视频生成|视频|生成)?(?:工具|服务|系统|服务器)(?:暂时不可用|繁忙|内部错误|临时故障))(?:[，,](?:未产出视频|未生成视频|未出片))?[。.!！]?$/.test(reason.replace(/\s+/g,''));
+  return {after,quota,failure,explicitFailure,resultUnknown,retryable,message,
+    started:!quota && !failure && (status === '生成中' || VIDEO_STARTED_RE.test(after)),
+    finished:!quota && !failure && (status === '已完成' || VIDEO_FINAL_RE.test(after)),
+    limited:!resultUnknown && !/(?:安全检查|完整性检查)/.test(reason+' '+after) &&
+      !/(?:并非|不是|没有).{0,6}(?:旧模型|老模型)/.test(reason+' '+after) &&
+      (MODEL_LIMIT_RE.test(after) || MODEL_LIMIT_RE.test(reason))};
 }
 
 function agentStopButton() {
@@ -894,12 +939,13 @@ function agentStopButton() {
 
 
 function composerRoot() {
-  return document.querySelector('[data-hatch-composer-chrome]');
+  const roots=[...document.querySelectorAll('[data-hatch-composer-chrome]')];
+  return roots.find(root=>[...root.querySelectorAll('textarea')].some(isVisible)) || roots[0] || null;
 }
 
 function composerTextarea() {
   const root = composerRoot();
-  return root ? root.querySelector('textarea') : null;
+  return root ? [...root.querySelectorAll('textarea')].find(isVisible) || null : null;
 }
 
 function composerSendButton() {
@@ -907,8 +953,9 @@ function composerSendButton() {
   if (!root) return null;
   const labels = new Set(['发送', 'Send', '发送消息', 'Send message', '送信', 'メッセージを送信']);
   return [...root.querySelectorAll('button')].find((button) => {
-    if (!isVisible(button) || !isEnabled(button)) return false;
-    const label = (button.getAttribute('aria-label') || '').trim();
+    if (!isVisible(button) || !isEnabled(button) || button.matches(':disabled') ||
+        button.closest('[aria-disabled="true"],[inert]') || getComputedStyle(button).pointerEvents==='none') return false;
+    const label = (button.getAttribute('aria-label') || button.title || button.innerText || '').trim();
     if (labels.has(label)) return true;
     const testid = (button.getAttribute('data-testid') || '').toLowerCase();
     return /composer.*send/.test(testid) && !/stop|cancel/.test(testid);
@@ -929,7 +976,7 @@ function attachmentCount() {
 
 const CARD_SELECTOR = '[data-hatch-video-wrapper]';
 const MEDIA_SELECTOR = '[data-hatch-thread-media]';
-const USER_TURN = '[data-message-role="user"],[data-testid="user-message"],[data-message-author-role="user"],[data-author="user"],[data-role="user"]';
+const USER_TURN = '[data-is-user="true"],[data-from-me="true"],[data-outgoing="true"],[data-message-direction="outgoing"],[data-sender="user"],[data-testid="hatch-user-message"],[data-hatch-user-message],[data-message-role="user"],[data-testid="user-message"],[data-message-author-role="user"],[data-author="user"],[data-role="user"]';
 const IGNORE_MEDIA = '[data-hatch-composer-chrome],textarea,script,style,template,noscript,[contenteditable="true"]';
 
 
@@ -939,7 +986,8 @@ const NON_RESULT_UI = [
   '[data-testid*="profile" i]','[aria-label*="头像"]','[aria-label*="avatar" i]',
   '[data-hatch-composer-chrome]','[data-hatch-attachment]','[data-attachment-id]',
 ].join(',');
-const REPLY = '[data-message-role="assistant"],[data-message-author-role="assistant"],[data-author="assistant"],[data-role="assistant"],.hatch-chat-groupable-bubble';
+const ASSISTANT = '[data-message-role="assistant"],[data-message-author-role="assistant"],[data-author="assistant"],[data-role="assistant"]';
+const REPLY = ASSISTANT + ',.hatch-chat-groupable-bubble';
 const OVERLAY = 'dialog,[role="dialog"],[aria-modal="true"],[data-testid*="media-viewer"],[data-testid*="video-viewer"],[data-testid*="lightbox" i],[data-hatch-media-viewer]';
 
 // New profiles may receive an unrelated scheduled-task tutorial immediately
@@ -986,9 +1034,163 @@ function videoCards() {
   return [...cards];
 }
 
-// A retried job can have several identical markers. Only the latest turn on
-// this account is eligible, and never a result past the next user message.
-function videoTurn(endMarker) {
+// A user may keep chatting in the worker. Only observe real input; never
+// cancel events, inspect the typed prompt, or treat our own .click() as a send.
+function noteManualAction(event) {
+  if (!video.active || !event.isTrusted) return;
+  // A file-picker change from the worker is also a trusted input event;
+  // only an edit in the text field transfers control to a human.
+  if (event.type==='input' && !event.target.matches?.('textarea,[contenteditable="true"]')) return;
+  video.lastAction = Date.now();
+  video.actionSeq++;
+  if (!composerRoot()?.contains(event.target)) return;
+  if (event.type==='input') video.manualEdit=true;
+  if (!video.chatNoted && ['keydown','input','click'].includes(event.type)) {
+    video.chatNoted=true;
+    send('worker:manual-chat',{jobId:video.jobId});
+  }
+  const enter = event.type==='keydown' && event.key==='Enter' && !event.shiftKey && !event.isComposing;
+  if (enter || (event.type==='click' && composerSendButton()?.contains(event.target))) video.manualSend=true;
+}
+for (const type of ['pointerdown','click','keydown','input','wheel']) {
+  document.addEventListener(type,noteManualAction,{capture:true,passive:true});
+}
+function manualInProgress() {
+  if (Date.now()-video.lastAction<8000) return true;
+  // A controlled input can stay focused and echo our own sent text after
+  // the user bubble is on screen. A different draft is protected even if blurred.
+  const draft = composerTextarea()?.value || '';
+  return !!draft.trim() && (video.manualEdit || video.chatNoted || draft !== video.submittedText);
+}
+
+const MESSAGE_ID = ['data-message-id','data-hatch-message-id','data-msg-id'];
+const REPLY_TO = ['data-reply-to-message-id','data-reply-to','data-parent-message-id','data-in-reply-to','data-hatch-reply-to'];
+const TASK_ID = ['data-generation-id','data-task-id','data-hatch-task-id'];
+const attrSelector = keys => keys.map(key=>'['+key+']').join(',');
+const BUBBLE = '.hatch-chat-groupable-bubble';
+const MESSAGE = [REPLY,attrSelector(MESSAGE_ID)].join(',');
+const LINKED = attrSelector([...REPLY_TO,...TASK_ID]);
+const QUOTE = 'blockquote,[data-quoted-message],[data-testid*="quoted-message"],[data-hatch-quoted-message]';
+const NO_READ = [IGNORE_MEDIA,NON_RESULT_UI,OVERLAY,QUOTE,'[hidden]','[aria-hidden="true"]'].join(',');
+const SIDE_PANEL = '[data-testid*="sidebar" i],[class*="sidebar" i]';
+function attrOf(el,keys) {
+  if(!el) return '';
+  for(const key of keys) {
+    const v=el.getAttribute(key)?.trim();
+    if(v && v.length<=180) return v;
+  }
+  return '';
+}
+
+// Some versions expose the same bubble class for both authors. In that case
+// an unclassified chat message is a boundary, not permission to take its media.
+function laterMessage(el) {
+  if(el.closest(USER_TURN)) return true;
+  if(!el.matches(BUBBLE) || el.closest(ASSISTANT) || isGuideBlock(el)) return false;
+  const text=norm(normalizeReceiptText(el.textContent));
+  if(!text || isCheckFailure(text) || VIDEO_RECEIPT.test(text) || el.querySelector(CARD_SELECTOR+','+MEDIA_SELECTOR)) return false;
+  if(/^(?:【任务结果·|(?:视频)?(?:生成中|已完成|额度不足|生成失败)\s*[｜|丨])/.test(text)) return false;
+  return !DELIVERY_RE.test(text) && !VIDEO_STARTED_RE.test(text) && !VIDEO_FINAL_RE.test(text) &&
+    !VIDEO_QUOTA_RE.test(text) && !VIDEO_ERROR_RE.test(text);
+}
+
+function receiptOf(row) {
+  if(!row || row.querySelector(USER_TURN+','+QUOTE)) return null;
+  const text=norm(normalizeReceiptText(row.textContent)).replace(/^(?:Muse|助手)\s*[:：]\s*/i,'');
+  const tags=text.match(/【任务结果·m-[a-z0-9]+】/gi);
+  if(!tags) return null;
+  const m=text.match(VIDEO_RECEIPT);
+  return tags.length===1 && m?.[1] ? {id:m[1],status:m[2],text} : {id:'',status:''};
+}
+
+// Never extend ownership from a nearby acknowledgement to a different
+// message. Across a user boundary we require a link on the result itself.
+function routeReplies({start,prompt,thread,stop,endMarker,follows,guard}) {
+  const id=endMarker.match(/·(m-[a-z0-9]+)】/i)?.[1];
+  const scope=thread || document.body;
+  const linkedValue=(el,keys)=>{
+    const owner=el.closest(attrSelector(keys));
+    return owner && owner!==scope && scope.contains(owner) && !owner.contains(start) ? attrOf(owner,keys) : '';
+  };
+  const promptRow=start.parentElement.closest(attrSelector(MESSAGE_ID));
+  const promptId=promptRow && promptRow!==scope && scope.contains(promptRow) &&
+    (!prompt || promptRow===prompt || promptRow.contains(prompt) || prompt.contains(promptRow)) ? attrOf(promptRow,MESSAGE_ID) : '';
+  const beforeStop=el=>!stop || (follows(el,stop) && !el.contains(stop));
+  const inThread=el=>{
+    if(!scope.contains(el) || !follows(start,el) || prompt?.contains(el) ||
+       el.closest(NO_READ+','+USER_TURN) || guideFor(el)) return false;
+    const panel=el.closest(SIDE_PANEL);
+    return !panel || panel.contains(start);
+  };
+  const isolated=!!stop || !!guard?.isolated || video.manualSend;
+  const blocked=isolated && !stop;
+  const later=[];
+  const taskIds=new Set();
+  const completedMessages=new Set();
+  const ownTask=attrOf(prompt,TASK_ID);
+  if(ownTask) taskIds.add(ownTask);
+  const receipts=new Map();
+  const read=row=>{
+    if(!receipts.has(row)) receipts.set(row,receiptOf(row));
+    return receipts.get(row);
+  };
+  const markerRows=[];
+  const rows=scope.querySelectorAll(MESSAGE+','+LINKED+',p,[role="alert"]');
+  for(const row of rows) {
+    if(!row.textContent.includes('【任务结果') || !inThread(row)) continue;
+    const r=read(row);
+    if(r) markerRows.push({row,id:r.id});
+    if(!id || r?.id!==id) continue;
+    const parent=linkedValue(row,REPLY_TO);
+    if(parent && parent!==promptId) continue;
+    const task=linkedValue(row,TASK_ID);
+    if(task) taskIds.add(task);
+    const messageId=linkedValue(row,MESSAGE_ID);
+    if(messageId && r.status==='已完成') completedMessages.add(messageId);
+    if((blocked || !beforeStop(row)) && !later.includes(r.text)) later.push(r.text);
+  }
+  const cards=[];
+  const proof=new Map();
+  for(const card of videoCards()) {
+    if(!inThread(card)) continue;
+    const owner=card.closest(MESSAGE);
+    const parent=linkedValue(card,REPLY_TO);
+    const task=linkedValue(card,TASK_ID);
+    const r=read(owner || card);
+    // A foreign tagged reply may be followed by a separate media-only row.
+    // It cannot borrow the positional fallback of the workstation turn.
+    const preceding=markerRows.findLast(m=>m.row.contains(card) || follows(m.row,card));
+    const messageId=linkedValue(card,MESSAGE_ID);
+    const messageMatched=messageId && completedMessages.has(messageId);
+    const siblings=owner?.querySelectorAll(CARD_SELECTOR);
+    if(isolated && siblings?.length>1 && !card.matches(LINKED)) continue;
+    const label=card.getAttribute('aria-label') || card.getAttribute('data-file-name') || '';
+    const file=label.match(/(?:^|\s)(m-[a-z0-9]+)\.(?:mp4|mov|webm)(?=$|\s)/i)?.[1];
+    // A conflicting parent, job or label is a veto even within the first turn.
+    if((parent && parent!==promptId) || (task && taskIds.size && !taskIds.has(task)) ||
+       (r && r.id!==id) || (file && file!==id)) continue;
+    let reason='';
+    if(parent && promptId===parent) reason='原消息回复';
+    else if(task && taskIds.has(task)) reason='生成任务编号';
+    else if(id && r?.id===id && r.status==='已完成') reason='同条完成回执';
+    else if(messageMatched) reason='同一回复编号';
+    else if(id && file===id) reason='原件编号';
+    else if(!blocked && beforeStop(card) && (!preceding || preceding.id===id)) reason='原消息范围';
+    if(!reason) continue;
+    cards.push(card);
+    proof.set(card,reason);
+  }
+  // One output was requested. Do not race two contradictory claims to disk.
+  if(isolated && guard?.expected===1 && cards.length>1) {
+    const strong=cards.filter(card=>proof.get(card)!=='原消息范围');
+    const keep=strong.length===1 ? strong[0] : null;
+    for(const card of cards) if(card!==keep) proof.delete(card);
+    return {cards:keep?[keep]:[],proof,later,isolated,blocked};
+  }
+  return {cards,proof,later,isolated,blocked};
+}
+
+function videoTurn(endMarker,guard) {
   if (!document.body || !endMarker) return null;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   let start = null;
@@ -997,8 +1199,8 @@ function videoTurn(endMarker) {
   let node;
   let tail = '';
   while ((node = walker.nextNode())) {
-    if (!node.parentElement || node.parentElement.closest(IGNORE_MEDIA + ',' + NON_RESULT_UI)) continue;
-    if (node.parentElement.closest('[data-message-author-role="assistant"],[data-message-role="assistant"],[data-author="assistant"],[data-role="assistant"]')) {
+    if (!node.parentElement || node.parentElement.closest(NO_READ)) continue;
+    if (node.parentElement.closest(ASSISTANT)) {
       tail='';
       continue;
     }
@@ -1017,19 +1219,21 @@ function videoTurn(endMarker) {
   }
   if (!start) return null;
   const follows = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-  for (const bubble of document.querySelectorAll(USER_TURN)) {
-    if (follows(start, bubble) && (!stop || follows(bubble, stop))) {
-      stop = bubble;
+  const prompt = start.parentElement.closest(USER_TURN) || start.parentElement.closest(BUBBLE);
+  const thread = start.parentElement.closest('[role="log"],[data-hatch-thread],[data-testid="hatch-thread"]');
+  if (stop && thread && !thread.contains(stop)) stop=null;
+  for (const bubble of (thread || document.body).querySelectorAll(USER_TURN+','+BUBBLE)) {
+    if(!follows(start,bubble) || prompt?.contains(bubble) || bubble.closest(NO_READ)) continue;
+    const panel=bubble.closest(SIDE_PANEL);
+    if(panel && !panel.contains(start)) continue;
+    if ((!stop || follows(bubble,stop)) && laterMessage(bubble)) {
+      stop=bubble;
       break;
     }
   }
-  const prompt = start.parentElement.closest(USER_TURN) || start.parentElement.closest('.hatch-chat-groupable-bubble');
-  const thread = start.parentElement.closest('[role="log"],[data-hatch-thread],[data-testid="hatch-thread"]');
-  const cards = videoCards().filter((card) => (!thread || thread.contains(card)) &&
-    follows(start, card) && !prompt?.contains(card) &&
-    (!stop || (follows(card, stop) && !card.contains(stop))));
-  const {after,guide} = turnText({walker,start,stop,thread,prompt,endMarker,follows});
-  return { start, count, after, guide, cards, hasNextTurn: !!stop };
+  const {cards,proof,later,isolated,blocked}=routeReplies({start,prompt,thread,stop,endMarker,follows,guard});
+  const {after,guide}=blocked ? {after:'',guide:false} : turnText({walker,start,stop,thread,prompt,endMarker,follows});
+  return {start,count,after:[after,...later].filter(Boolean).join('\n'),guide,cards,proof,hasNextTurn:isolated};
 }
 
 // Older messages can be virtualized. Move only the conversation pane
@@ -1061,7 +1265,7 @@ function previousMessagePage() {
 // Read the bounded message range, not the remainder of document.body.
 // Join inline text nodes (including split tags), keeping different replies separate.
 function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
-  const skip = [IGNORE_MEDIA, NON_RESULT_UI, OVERLAY, USER_TURN,
+  const skip = [IGNORE_MEDIA, NON_RESULT_UI, OVERLAY, QUOTE, USER_TURN,
     'footer','[hidden]','[aria-hidden="true"]','[role="menu"]','[role="listbox"]',
     '[data-testid*="history-list" i]'].join(',');
   // Muse can wrap the entire conversation in a sidebar-layout container.
@@ -1101,13 +1305,13 @@ function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
     const bubble = el.closest(REPLY);
     // A whole assistant bubble can be clickable. Read its text, not controls
     // embedded inside it, retry suggestions, unrelated buttons or sidebars.
-    // Some quota alerts are clickable cards. Ignore the nested upgrade
-    // button, but retain the service's own message and short receipt.
+    // Status cards may be clickable without a surrounding assistant bubble.
+    // Retain the status, not nested action labels, navigation or suggestions.
     const serviceCard = button?.matches('[role="button"]:not(button)') &&
       !button.closest('[role="menuitem"]') && (() => {
-        const label=norm(button.innerText || '');
+        const label=norm(normalizeReceiptText(button.innerText));
         return /你已达到每周视频生成数量上限/.test(label.replace(/\s+/g,'')) ||
-          (VIDEO_RECEIPT.test(label) && /额度不足\s*[｜|丨]/.test(label));
+          VIDEO_RECEIPT.test(label) || isCheckFailure(label);
       })();
     const receiptWrapper = button && bubble && (button.contains(bubble) ||
       (button.matches('[role="button"]:not(button)') &&
@@ -1122,9 +1326,9 @@ function turnText({walker,start,stop,thread,prompt,endMarker,follows}) {
       if (head.trim()) lines.push(head);
       break;
     }
-    const block = el.closest('p,li,[role="alert"]') || bubble || (serviceCard && button) || el.closest('div') || el;
+    const block = (serviceCard && button) || el.closest('p,li,[role="alert"]') || bubble || el.closest('div') || el;
     const newReceipt = text.trimStart().startsWith('【任务结果') ||
-      (VIDEO_RECEIPT.test(norm(text)) && !/【任务结果·[^】]*】\s*$/.test(lines.at(-1) || ''));
+      (VIDEO_RECEIPT.test(norm(normalizeReceiptText(text))) && !/【任务结果·[^】]*】\s*$/.test(lines.at(-1) || ''));
     if (last===block && lines.length && !newReceipt) lines[lines.length-1]+=text;
     else lines.push(text);
     last=block;
@@ -1309,7 +1513,7 @@ async function commitMedia(result, card, index, token, inbox) {
   const {width,height,duration,buffer,sha256,ext}=result;
   const sourceName=pickOutputName(card).replace(/\.(?:mp4|mov|webm)$/i, '.'+ext);
 
-  send('guest:video-progress', {jobId, stage:'downloading', text:`已校验第 ${index} 个视频，正在保存`});
+  send('guest:video-progress', {jobId, stage:'downloading', text:`已校验第 ${index} 个视频，正在保存`, detail:'归属依据：'+inbox.proof});
 
   send('guest:video-output-begin', {
     jobId,
@@ -1359,13 +1563,6 @@ async function clearComposerAttachments(token) {
   }
 }
 
-function setComposerPrompt(value) {
-  const textarea = composerTextarea();
-  if (!textarea) return false;
-  setInputValue(textarea, value);
-  return textarea.value === value;
-}
-
 async function requestWorkerUpload(jobId, assetCount, token) {
   const root = composerRoot();
   const input = root ? root.querySelector('input[type="file"]') : null;
@@ -1411,13 +1608,80 @@ async function requestWorkerUpload(jobId, assetCount, token) {
   await sleep(1200);
 }
 
+// Wait for an actionable, stable composer. Draft recovery is allowed only
+// before the single click, never while confirming delivery or retrieving.
+async function prepareSend(endMarker, prompt, token, baselineCount) {
+  const text=prompt.replace(/\r\n?/g,'\n');
+  const started=Date.now();
+  let writes=0, lastWrite=0, stable=null, nextNotice=0;
+  const ready=await waitUntil(()=>{
+    const input=composerTextarea();
+    const now=Date.now();
+    const button=composerSendButton();
+    const editable=input && !input.readOnly && isEnabled(input) && isVisible(input);
+    if (video.manualSend || video.manualEdit)
+      return {error:'检测到手动编辑，已停止自动提交'};
+    if (editable && input.value!==text) {
+      stable=null;
+      if (input.value) return {error:'输入框内容已改变，已停止自动提交'};
+      if (writes<3 && (!writes || now-lastWrite>=1600)) {
+        if (writes && markerStats(endMarker).count>baselineCount) return {sent:true};
+        writes++; lastWrite=now;
+        setInputValue(input,text);
+      }
+    } else if (editable && button && !agentStopButton()) {
+      if (stable?.button===button && stable.input===input && now-stable.since>=300)
+        return {button,input};
+      if (stable?.button!==button || stable.input!==input) stable={button,input,since:now};
+    } else stable=null;
+    if (now-started>=4000 && now>=nextNotice) {
+      const why=!editable?'输入框正在加载':input.value!==text?'正在恢复输入内容':'等待发送按钮可用';
+      send('guest:video-progress',{jobId:video.jobId,stage:'composer_ready',
+        text:why+'，尚未发送',detail:`已等 ${Math.floor((now-started)/1000)} 秒，已恢复 ${Math.max(0,writes-1)} 次`});
+      nextNotice=now+10000;
+    }
+    return null;
+  },60000,token,200);
+  if(token!==state.token) throw new VideoFailure('任务已停止','canceled');
+  if (ready?.sent || markerStats(endMarker).count>baselineCount) return false;
+  if (ready?.error) throw new VideoFailure(ready.error,'ui');
+  if (!ready) {
+    const input=composerTextarea();
+    const why=!input?'未找到输入框':input.value!==text?'提示词未能稳定写入':'发送按钮持续不可用';
+    throw new VideoFailure('Muse '+why+'，任务未提交','ui');
+  }
+  if (ready.input!==composerTextarea() || ready.input.value!==text ||
+      ready.button!==composerSendButton() || video.manualSend || video.manualEdit)
+    throw new VideoFailure('提交前输入框发生变化，已停止自动提交','ui');
+  return ready.button;
+}
+
+function checkRetrySource() {
+  if (!video.retryOf) return;
+  if (!video.autoMode || video.retryCanceled || video.manualSend || video.manualEdit || video.chatNoted)
+    throw new VideoFailure('已关闭自动模式或已手动接管', 'ui');
+  const {endMarker,message} = video.retryOf;
+  const turn = videoTurn(endMarker);
+  const reply = readVideoFeedback(turn?.after, endMarker);
+  if (turn?.count !== 1 || turn.hasNextTurn || turn.cards.length || agentStopButton() ||
+      !reply.retryable || reply.message !== message)
+    throw new VideoFailure('原任务状态已变化', 'ui', {retryChanged:true});
+}
+
 async function sendVideoPromptOnce(endMarker, prompt, token) {
+  checkRetrySource();
   const baselineCount = markerStats(endMarker).count;
-  if (!setComposerPrompt(prompt)) throw new VideoFailure('未找到 Muse 提示词输入框', 'ui');
-  const sendButton = await waitUntil(() => composerSendButton(), 15000, token, 200);
-  if (token !== state.token) throw new VideoFailure('任务已停止', 'canceled');
-  if (!sendButton) throw new VideoFailure('Muse 输入框未就绪，无法提交', 'ui');
-  clickEl(sendButton);
+  if (video.retryOf && baselineCount) throw new VideoFailure('已存在相同任务标记', 'ui');
+  const button=await prepareSend(endMarker, prompt, token, baselineCount);
+  if (button) {
+    if(token!==state.token) throw new VideoFailure('任务已停止','canceled');
+    if(button!==composerSendButton() || video.manualSend || video.manualEdit) throw new VideoFailure('发送状态已变化，任务未提交','ui');
+    checkRetrySource();
+    video.sendAttempted = true;
+    clickEl(button);
+  } else {
+    video.sendAttempted = true;
+  }
   const outcome = await waitUntil(() => {
     if (token !== state.token) return { canceled: true };
     const stats = markerStats(endMarker);
@@ -1447,16 +1711,6 @@ async function submitVideoPrompt(endMarker, prompt, token) {
   });
   return outcome;
 }
-
-async function sendFollowUp(text, token) {
-  if (!setComposerPrompt(text)) return false;
-  const button = await waitUntil(() => composerSendButton(), 10000, token, 200);
-  if (!button) return false;
-  clickEl(button);
-  await sleep(900);
-  return true;
-}
-
 
 function pickOutputName(card) {
   const label = card.getAttribute('aria-label') || '';
@@ -1537,7 +1791,7 @@ function makeInbox(payload) {
     indices: new Set(saved.map((o) => o.index)),
     oldIndices: new Set(saved.filter((o) => !o.sha256).map((o) => o.index)),
     hashes: new Set(saved.map((o) => o.sha256).filter(Boolean)),
-    used: new WeakSet(), attempts: new Map(), previewed: new WeakMap(),
+    isolated: !!payload.isolated, used: new WeakSet(), attempts: new Map(), previewed: new WeakMap(),
     probes: new Map(), preview: null, wake: null, retry: '', retries: 0,
     outputs: [], lastReason: '', modelLimited: false,
   };
@@ -1640,6 +1894,12 @@ function newViewer(before) {
 function activePreview(inbox, pending, token) {
   const preview = inbox.preview;
   if (!preview) return null;
+  // A trusted click can open an unrelated preview while a lazy player is loading.
+  // Never adopt or close a viewer after the user has taken control.
+  if (preview.actionSeq!==video.actionSeq) {
+    inbox.preview=null;
+    return null;
+  }
   if (!preview.viewer) {
     preview.viewer = newViewer(preview.before);
   }
@@ -1669,7 +1929,7 @@ function beginProbe(card, src, viewer, inbox) {
 function stopProbes(inbox, token) {
   for (const task of inbox.probes.values()) task.controller.abort();
   inbox.probes.clear();
-  if (inbox.preview?.viewer) closeVideoViewer(inbox.preview.viewer,token).catch(()=>{});
+  if (inbox.preview?.viewer && inbox.preview.actionSeq===video.actionSeq) closeVideoViewer(inbox.preview.viewer,token).catch(()=>{});
   inbox.preview=null;
   inbox.wake?.();
 }
@@ -1685,7 +1945,9 @@ async function collectReadyCards(cards, inbox, token) {
   for (const card of pending) {
     const last=inbox.previewed.get(card);
     if (!last || now-last.scroll >= 10000) {
-      try { card.scrollIntoView({block:'nearest',inline:'nearest'}); } catch {}
+      if (!manualInProgress()) {
+        try { card.scrollIntoView({block:'nearest',inline:'nearest'}); } catch {}
+      }
       inbox.previewed.set(card,{...last,scroll:now,click:last?.click || 0});
     }
     const direct=cardMediaUrls(card);
@@ -1696,13 +1958,13 @@ async function collectReadyCards(cards, inbox, token) {
       const t=inbox.probes.get(url);
       return (t && !t.bytes && now-t.started>=2500) || inbox.attempts.has(url);
     });
-    if (!toPreview && !preview && needsPreview && (!last?.click || now-last.click>=7000)) {
+    if (!toPreview && !preview && needsPreview && (!last?.click || (video.autoMode && now-last.click>=7000))) {
       const control=previewTrigger(card,last?.attempt || 0);
       if (control) toPreview={control,card};
     }
   }
   for (const [src,task] of inbox.probes) {
-    if (!task.viewer && !task.card.isConnected) {
+    if (!inbox.isolated && !task.viewer && !task.card.isConnected) {
       const same=candidates.filter(c=>c.src===src && !c.viewer);
       if (same.length===1) task.card=same[0].card;
     }
@@ -1728,11 +1990,14 @@ async function collectReadyCards(cards, inbox, token) {
       continue;
     }
     if (token!==state.token) throw new VideoFailure('任务已停止','canceled');
-    if (!task.card.isConnected || !videoTurn(inbox.endMarker)?.cards.includes(task.card) ||
+    const verified=videoTurn(inbox.endMarker,inbox);
+    if (!task.card.isConnected || !verified?.proof.has(task.card) ||
+        (task.viewer && (preview?.viewer!==task.viewer || preview.actionSeq!==video.actionSeq)) ||
         !cardMediaUrls(task.viewer||task.card).includes(src)) continue;
     let index=1;
     while(inbox.indices.has(index)) index++;
     if (index>inbox.expected) return;
+    inbox.proof=verified.proof.get(task.card);
     const saved=await commitMedia(result,task.card,index,token,inbox);
     inbox.attempts.set(src,{next:Infinity});
     inbox.hashes.add(saved.sha256);
@@ -1744,10 +2009,10 @@ async function collectReadyCards(cards, inbox, token) {
   }
   if (token!==state.token) throw new VideoFailure('任务已停止','canceled');
   if (toPreview && !inbox.used.has(toPreview.card) && toPreview.card.isConnected &&
-      !overlayPlayers().some(isVisible) && videoTurn(inbox.endMarker)?.cards.includes(toPreview.card)) {
+      !manualInProgress() && !overlayPlayers().some(isVisible) && videoTurn(inbox.endMarker,inbox)?.cards.includes(toPreview.card)) {
     const {card,control}=toPreview;
     const before=new Set(overlayPlayers());
-    inbox.preview={before,card,viewer:null,until:Date.now()+5200};
+    inbox.preview={before,card,viewer:null,actionSeq:video.actionSeq,until:Date.now()+5200};
     const progress=inbox.previewed.get(card);
     progress.click=Date.now();
     progress.attempt=(progress.attempt||0)+1;
@@ -1781,12 +2046,12 @@ async function collectReadyCards(cards, inbox, token) {
   for(const {card,src,viewer} of candidates){
     if (inbox.probes.size>=2) break;
     if (inbox.used.has(card) || inbox.probes.has(src) || !card.isConnected ||
-        (inbox.attempts.get(src)?.next || 0)>Date.now()) continue;
+        (!video.autoMode && inbox.attempts.has(src)) || (inbox.attempts.get(src)?.next || 0)>Date.now()) continue;
     beginProbe(card,src,viewer,inbox);
   }
 }
 
-function describeMedia(inbox, age, cards) {
+function describeMedia(inbox, age, cards, autoMode = false) {
   const active=[...inbox.probes.values()];
   const checking=active.find(t=>t.phase==='checking_media');
   const reading=active.filter(t=>t.bytes>0).sort((a,b)=>b.bytes-a.bytes)[0];
@@ -1800,7 +2065,7 @@ function describeMedia(inbox, age, cards) {
   if (active.length) return ['requesting_media','已找到视频地址，等待文件响应'];
   const wait=`已等 ${Math.floor(age/1000)} 秒`;
   if (!cards.length) return ['waiting_media',`视频卡片正在刷新，继续查收（${wait}）`];
-  if (inbox.retry) return ['waiting_media',`${inbox.retry}，正在自动重试（${wait}）`];
+  if (inbox.retry) return ['waiting_media',`${inbox.retry}，${autoMode ? '正在自动重试' : '等待新地址'}（${wait}）`];
   if (inbox.lastReason) return ['waiting_media',`已跳过${inbox.lastReason}，等待本任务成片（${wait}）`];
   if (age>=20000) return ['waiting_media','仍在查收，可在原视频预览中右键另存（'+wait+'）'];
   return ['waiting_media',`卡片已出现，等待可用的视频地址（${wait}）`];
@@ -1827,7 +2092,7 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
   let idleSince = 0;
   let errorSince = 0;
   let errorSignal = '';
-  let followUp = false;
+  let retrySince = 0;
   let firstCardAt = 0;
   let reportedDone = false;
   let nextSearch = started + 2300;
@@ -1835,7 +2100,13 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
   let historyStatus = '';
   while (true) {
     if (token !== state.token) throw new VideoFailure('任务已停止', 'canceled');
-    const turn = videoTurn(endMarker);
+    const turn = videoTurn(endMarker,inbox);
+    if (!inbox.isolated && (turn?.hasNextTurn || video.manualSend)) {
+      // Persist the fence in the trace: removing a virtualized message or
+      // clicking 'retrieve' must never make an unrelated file eligible again.
+      inbox.isolated=true;
+      send('guest:video-progress',{jobId, stage:'turn_guard',text:'检测到后续对话，已隔离其他任务'});
+    }
     if (!turn && !located && retrieveOnly && Date.now() >= nextSearch && previousPages < 24) {
       const result = previousMessagePage();
       previousPages++;
@@ -1860,7 +2131,7 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
     const sending = SEND_PENDING_RE.test(after);
     const unconfirmedLabel = UNCONFIRMED_RE.test(after);
     const onlyGuide = turn?.guide && !feedback.started && !feedback.finished && !after.trim() && !cards.length;
-    const busy = !turn?.hasNextTurn && !!agentStopButton();
+    const busy = !inbox.isolated && !!agentStopButton();
     if (feedback.limited) inbox.modelLimited = true;
     if (sending || onlyGuide) uncertain = true;
     if (feedback.started && !quota && !failure) acknowledged = true;
@@ -1871,25 +2142,37 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
       if (inbox.indices.size >= expected) break;
     }
     const now = Date.now();
-    const kind = quota ? 'quota' : failure ? 'generation' : '';
+    const kind = quota ? 'quota' : feedback.resultUnknown ? 'unconfirmed' : failure ? 'generation' : '';
     // A stable, explicit refusal overrides an earlier 'generating' acknowledgement
     // and even a stale stop button. Always let validated media win first.
     const terminal = quota || (kind === 'generation' && feedback.explicitFailure);
     const probing=!!inbox.probes?.size;
     const moving=probing && [...inbox.probes.values()].some(t=>t.phase==='checking_media' || (t.bytes && now-t.lastByte<20000));
-    if (kind && (!busy || terminal)) {
-      const signal = terminal ? feedback.message : kind;
-      if (signal !== errorSignal) errorSince = now;
+    // A stable ambiguous reply offers retrieval only. Leave a grace period
+    // for late cards even if an earlier acknowledgment or stop button remains.
+    const checkingReceipt = !!kind && (!busy || terminal || feedback.resultUnknown);
+    if (checkingReceipt) {
+      const signal = terminal || feedback.resultUnknown ? feedback.message : kind;
+      if (signal !== errorSignal) { errorSince = now; retrySince = 0; }
       errorSignal = signal;
-      const grace = terminal ? (busy ? 3500 : 1500) : 30000;
-      const checkingVideo = terminal && (moving || (probing && now-errorSince < 8000));
-      if (now - errorSince >= grace && !checkingVideo) {
+      const canRetry = video.autoMode === true && !video.retryOf && !retrieveOnly && !uncertain &&
+        feedback.retryable && !busy && !sending && !unconfirmedLabel && !inbox.modelLimited &&
+        !firstCardAt && !reportedDone && !probing && !inbox.preview && !inbox.indices.size &&
+        !inbox.isolated && turn?.count === 1 && !turn.cards.length && !video.manualSend &&
+        !video.manualEdit && !video.chatNoted && !manualInProgress() && !composerTextarea()?.value?.trim() &&
+        !attachmentCount();
+      retrySince = canRetry ? retrySince || now : 0;
+      const grace = feedback.resultUnknown ? 8000 : terminal ? (busy ? 3500 : 1500) : 30000;
+      const checkingVideo = (terminal || feedback.resultUnknown) &&
+        (moving || (probing && now-errorSince < (feedback.resultUnknown ? 30000 : 8000)));
+      if (now - errorSince >= grace && !checkingVideo && (!canRetry || now - retrySince >= 5000)) {
         if (inbox.indices.size) break;
-        throw new VideoFailure(feedback.message, kind, {quota,terminal,modelLimited:inbox.modelLimited});
+        throw new VideoFailure(feedback.message, kind, {quota,terminal,retryable:canRetry,modelLimited:inbox.modelLimited});
       }
     } else {
       errorSignal = '';
       errorSince = 0;
+      retrySince = 0;
     }
     if (!located && retrieveOnly && now - started >= 30000) {
       throw new VideoFailure('当前对话未找到原任务标记，请通过溯源定位', 'unconfirmed');
@@ -1905,12 +2188,14 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
     if (recheckUntil && unconfirmedLabel && idle >= SEND_RECHECK_MS && !inbox.indices.size) {
       throw new VideoFailure('原对话仍显示未确认送达，可稍后查收原任务', 'unconfirmed');
     }
-    if (!retrieveOnly && !inbox.indices.size && idle >= (unconfirmedLabel || onlyGuide ? 20000 : SEND_RECHECK_MS)) {
+    const allowReload = video.autoMode === true && !retrieveOnly && !inbox.isolated &&
+      !video.manualEdit && !video.chatNoted && !manualInProgress();
+    if (allowReload && !inbox.indices.size && idle >= (unconfirmedLabel || onlyGuide ? 20000 : SEND_RECHECK_MS)) {
       throw new VideoFailure('正在重新读取原对话', 'recheck', {deadline});
     }
     // One read-only refresh when a stale, idle placeholder has no usable source.
     // Never interrupt a transfer, confirmed ongoing generation, or a partial batch.
-    if (!retrieveOnly && firstCardAt && now-firstCardAt>=45000 && turn && !turn.hasNextTurn &&
+    if (allowReload && firstCardAt && now-firstCardAt>=45000 && turn && !turn.hasNextTurn &&
         !kind && !busy && !probing && !inbox.preview && !inbox.indices.size &&
         (!acknowledged || reportedDone) && !cards.some(card=>card.matches('[aria-busy="true"]') ||
           /正在生成|生成中|排队中|generating|processing/i.test(card.innerText || ''))) {
@@ -1918,32 +2203,40 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
     }
     // No time limit for acknowledged cloud generation. A missing reply is
     // different: keep the original marker and offer a read-only retry.
-    const waitingForCloud = !turn?.hasNextTurn && !reportedDone && (acknowledged || (busy && !manual));
+    const waitingForCloud = !inbox.isolated && !reportedDone &&
+      ((acknowledged && !VIDEO_QUESTION_RE.test(after)) || (busy && !manual));
     const expiry = Math.max(deadline, firstCardAt ? firstCardAt + 60000 : 0, locatedAt + 10000);
-    if ((!retrieveOnly || located) && !waitingForCloud && !moving && !(kind && (!busy || terminal)) && now >= expiry) {
+    if ((!retrieveOnly || located) && !waitingForCloud && !moving && !checkingReceipt && now >= expiry) {
+      if (!inbox.indices.size && inbox.isolated && !cards.length)
+        throw new VideoFailure('检测到后续对话，尚无法确认视频归属，未保存其他任务的成片','unconfirmed');
       if (!inbox.indices.size && !firstCardAt) throw new VideoFailure('尚未查到原任务的视频', 'unconfirmed');
       break;
-    }
-    if (!retrieveOnly && turn && !turn.hasNextTurn && !uncertain && !busy && !kind && !acknowledged && !reportedDone && !firstCardAt && !followUp &&
-        now - started > 120000 && VIDEO_QUESTION_RE.test(after)) {
-      followUp = true;
-      await sendFollowUp('请直接使用本次上传的附件素材，按上一条消息里的最高指令立即生成，不需要额外上传或再次确认。',token);
     }
     let stage = 'generating';
     let text = '正在等待原任务视频，出片后自动保存';
     if (inbox.indices.size) {
       stage = 'waiting_more';
       text = `已保存 ${inbox.indices.size}/${expected} 个视频，继续等候其余结果`;
+    } else if (feedback.resultUnknown && !moving) {
+      stage = 'confirming';
+      text = 'Muse 暂未确认结果，正在核对原任务视频，不会重提';
     } else if (terminal && !moving) {
       stage = 'verifying';
-      text = quota ? 'Muse 已提示额度不足，正在核对本次回执' : 'Muse 已返回生成失败，正在核对本次回执';
+      text = retrySince ? '正在复核失败回执和成片，确认后将自动重提一次'
+        : quota ? 'Muse 已提示额度不足，正在核对本次回执' : 'Muse 已返回生成失败，正在核对本次回执';
+    } else if (inbox.isolated && !cards.length && !kind) {
+      stage='confirming';
+      text='已隔离后续对话，正在核对原任务的成片归属';
     } else if (firstCardAt) {
-      [stage,text]=describeMedia(inbox,now-firstCardAt,cards);
+      [stage,text]=describeMedia(inbox,now-firstCardAt,cards,video.autoMode);
     } else if (kind) {
       stage = 'verifying';
       text = '正在核对本次任务的返回状态';
     } else if (reportedDone) {
       text = 'Muse 已报告完成，正在查找并校验成片';
+    } else if (!inbox.isolated && !busy && VIDEO_QUESTION_RE.test(after)) {
+      stage = 'confirming';
+      text = 'Muse 请求补充信息，请查看画面。不会自动追加消息';
     } else if (acknowledged) {
       text = 'Muse 已开始生成，出片后自动保存';
     } else if (uncertain) {
@@ -1993,9 +2286,13 @@ async function runVideoJob(payload, token) {
   const composer = await waitForComposer(token, 45000);
   if (token !== state.token) throw new VideoFailure('任务已停止', 'canceled');
   if (!composer) throw new VideoFailure('Muse 工作台未加载完成', 'ui');
-  await clearComposerAttachments(token);
+  if (video.manualEdit || video.manualSend || composerTextarea()?.value?.trim())
+    throw new VideoFailure('输入框已有草稿，未覆盖或发送','ui');
+  checkRetrySource();
+  if (video.retryOf && attachmentCount()) throw new VideoFailure('输入区已有素材，已停止重提','ui');
+  if (!video.retryOf) await clearComposerAttachments(token);
   if (token !== state.token) throw new VideoFailure('任务已停止', 'canceled');
-  if (composerTextarea()) setInputValue(composerTextarea(), '');
+  if (video.manualEdit || video.manualSend) throw new VideoFailure('检测到手动编辑，已停止自动提交','ui');
   await sleep(300);
 
   // During onboarding the composer may be remounted. Wait for a stable,
@@ -2017,8 +2314,10 @@ async function runVideoJob(payload, token) {
     return Date.now() - began >= initialDelay && Date.now() - stableAt >= 1600;
   }, 45000, token, 250);
   if (!ready && token === state.token) throw new VideoFailure('会话尚在初始化，未提交任务，请稍后重试', 'ui');
+  if (video.manualEdit || video.manualSend) throw new VideoFailure('检测到手动编辑，已停止自动提交','ui');
   if (token !== state.token) throw new VideoFailure('任务已停止', 'canceled');
 
+  checkRetrySource();
   if (assetCount > 0) {
     send('guest:video-progress', { jobId, stage: 'uploading', text: `正在上传 ${assetCount} 个参考素材` });
     await requestWorkerUpload(jobId, assetCount, token);
@@ -2028,6 +2327,7 @@ async function runVideoJob(payload, token) {
 
   send('guest:video-progress', { jobId, stage: 'sending', text: '正在向 Muse 提交任务' });
   const delivery = await submitVideoPrompt(endMarker, prompt, token);
+  video.submittedText = prompt.replace(/\r\n?/g,'\n');
 
   return waitForNewVideoCards({baseline, inbox: makeInbox(payload), token, pending: delivery.pending});
 }
@@ -2135,11 +2435,25 @@ ipcRenderer.on('host:locate-marker', (_event, payload) => {
   });
 });
 
+ipcRenderer.on('host:auto-mode', (_event, enabled) => {
+  video.autoMode = enabled === true;
+  if (!video.autoMode && video.retryOf) video.retryCanceled = true;
+});
+
 function startVideoJob(payload, retrieveOnly = false) {
   const token = ++state.token;
   cancelPendingTotp();
   state.running = false;
   video.active = true;
+  video.autoMode = payload.autoMode === true;
+  video.retryOf = retrieveOnly ? null : payload.retryOf;
+  video.submittedText = '';
+  video.sendAttempted = false;
+  video.retryCanceled = false;
+  video.manualSend = false;
+  video.chatNoted = false;
+  video.manualEdit = false;
+  video.lastAction = 0;
   video.uploadWaiter = null;
   video.jobId = String((payload && payload.jobId) || '');
   const run = retrieveOnly ? retrieveVideoJob : runVideoJob;
@@ -2164,8 +2478,17 @@ function startVideoJob(payload, retrieveOnly = false) {
         send('guest:video-recheck', { jobId: video.jobId, deadline: err.extra.deadline, media: !!err.extra.media });
         return;
       }
+      const retrySkipped = !!video.retryOf && !video.sendAttempted;
+      if (retrySkipped && !video.manualEdit && !video.manualSend) {
+        const draft = composerTextarea();
+        if (draft && draft.value === payload.prompt.replace(/\r\n?/g,'\n')) setInputValue(draft,'');
+      }
       send('guest:video-error', {
         jobId: video.jobId,
+        endMarker: payload.endMarker,
+        retryable: !!(video.autoMode && err instanceof VideoFailure && err.extra.retryable),
+        retrySkipped,
+        retryChanged: retrySkipped && !!err.extra?.retryChanged,
         message: err && err.message ? err.message : String(err),
         kind: err instanceof VideoFailure ? err.kind : 'error',
         terminal: !!(err instanceof VideoFailure && err.extra.terminal),

@@ -11,6 +11,9 @@ const old = process.env.MUSE_TEST_OLD === '1';
 const quick = process.env.MUSE_TEST_FAST === '1';
 const delivery = process.env.MUSE_TEST_DELIVERY || '';
 let reads = 0;
+const autoCase = delivery.startsWith('auto-');
+const withRecovery = (autoCase && !['auto-off','auto-switch','auto-resume-off','auto-file-off','auto-unknown-off'].includes(delivery)) ||
+  ['failure-resume','first-use','tip-only','idlecard','retryfast','recheck','missing','avatar','migrate','old-avatar','check-retrieve'].includes(delivery);
 const dir = fs.mkdtempSync(path.join(process.env.MUSE_TEST_DIR || os.tmpdir(), 'muse-retrieval-'));
 process.env.MUSE_SWITCHER_DATA_DIR = dir;
 process.env.MUSE_SWITCHER_SKIP_LOCK = '1';
@@ -99,11 +102,20 @@ function simulatedPage(route) {
     </script>`;
 }
 if (delivery==='save-failure') jobs.find(j=>j.seq===18).exportSettings={directory:dir+'-unavailable'};
-if (testAccess || ['studio','prompt','file-import'].includes(delivery)) jobs.splice(jobs.findIndex(j => j.seq === 18),1);
-if (delivery==='quota-retrieve') {
+if (testAccess || ['studio','independent','prompt','file-import'].includes(delivery)) jobs.splice(jobs.findIndex(j => j.seq === 18),1);
+if (['mix-recover','mix-ambiguous','mix-hidden'].includes(delivery)){
+  const j=jobs.find(j=>j.seq===18);
+  Object.assign(j,{status:'pending_download',stage:'unconfirmed',accountId:'fixture',startedAt:2000,finishedAt:34000});
+  if(delivery==='mix-hidden')j.trace.push({stage:'turn_guard',text:'后续对话'});
+}
+if (['quota-retrieve','check-retrieve'].includes(delivery)) {
   Object.assign(jobs.find(j=>j.seq===18),{status:'pending_download',stage:'unconfirmed',accountId:'fixture',startedAt:2000,finishedAt:34000});
 }
-if (delivery==='failure-resume') {
+if (autoCase) {
+  const j = jobs.find(j=>j.seq===18);
+  j.promptFinal='【最高指令·m-test18】\n【提交正文开始·m-test18】\nstore m-test18 verbatim\n【提交正文结束·m-test18】\n【最高指令结束·m-test18】';
+}
+if (delivery==='failure-resume' || delivery.startsWith('auto-resume')) {
   Object.assign(jobs.find(j=>j.seq===18),{status:'running',stage:'generating',accountId:'fixture',startedAt:Date.now()-230000,
     trace:[{stage:'sent',text:'已看到任务消息，等待视频'}]});
 }
@@ -156,7 +168,7 @@ if (['panel','gallery'].includes(delivery)) {
 }
 fs.writeFileSync(file('jobs.json'), JSON.stringify({version:1,nextSeq:20,jobs}));
 const exportRoot = dir+'-videos';
-const accounts = Array.from({length:['studio','gallery','panel'].includes(delivery) ? 6 : 1},(_,i)=>({
+const accounts = Array.from({length:['studio','independent','gallery','panel'].includes(delivery) ? 6 : 1},(_,i)=>({
   id:i ? 'fixture'+i : 'fixture',email:'fixture'+i+'@example.invalid',passwordCipher:'offline-dummy',
   modelLimited:i>=2 && i<5,quotaBlockedUntil:i===5 ? Date.now()+3600000 : 0,
 }));
@@ -165,7 +177,7 @@ if (delivery==='studio') {
   require('electron').dialog.showOpenDialog=async()=>({canceled:false,filePaths:[exportRoot]});
 }
 fs.writeFileSync(file('accounts.json'), JSON.stringify({
-  version:1, activeId:'fixture', settings:{view:testAccess?'accounts':'studio',concurrency:1,autoLogin:true,guideMutedOn:new Date().toLocaleDateString('sv-SE')},
+  version:1, activeId:'fixture', settings:{...(withRecovery?{autoMode:true}:{}),view:testAccess?'accounts':'studio',concurrency:1,autoLogin:true,guideMutedOn:new Date().toLocaleDateString('sv-SE')},
   accounts,
 }));
 let scenario = 18;
@@ -178,7 +190,116 @@ function page() {
   const end = turn(90) + other;
   let body = turn(9) + other + (n === 10 ? turn(10) + other : '') + turn(n);
   let js = '';
-  if (n===18 && ['first-use','tip-only'].includes(delivery)) {
+  if(n===18 && autoCase) {
+    reads++;
+    const good='<div data-hatch-video-wrapper data-video-url="/good.mp4">result</div>';
+    if(delivery.startsWith('auto-resume') || reads>1) body=turn(18)+good;
+    else {
+      body=turn(9)+other;
+      const reason=({'auto-safety':'视频模型安全检查拦截，未产出视频','auto-busy':'视频生成服务繁忙',
+        'auto-unknown-off':'视频模型连续两次返回结果无法确认','auto-unknown-on':'服务端返回500，结果无法确认',
+        'auto-unknown-late':'已提交，但结果无法确认。','auto-overload':'视频生成繁忙，请稍后再试。','auto-500':'服务端返回500，服务繁忙',
+        'auto-quota':'额度不足','auto-refused':'无法生成此视频','auto-unsure':'未返回具体原因'})[delivery] ||
+        '视频工具完整性检查未通过，未产出视频';
+      const answer='<div class="hatch-chat-groupable-bubble">生成中｜已受理</div><div class="hatch-chat-groupable-bubble">生成失败｜'+reason+'</div>';
+      js=`let sends=0;const good=${JSON.stringify(good)};
+        document.querySelector('button').onclick=()=>{
+          sends++;
+          const p=document.createElement('p'), input=document.querySelector('textarea');
+          p.dataset.messageAuthorRole='user';p.textContent=input.value;
+          document.body.append(p);input.value='';
+          fetch('/sent',{method:'POST',body:p.textContent});
+          const which='${delivery}', append=html=>document.body.insertAdjacentHTML('beforeend',html);
+          if (which==='auto-file-off') {
+            append('<div id="file" data-hatch-video-wrapper data-video-url="/expired.mp4">result</div>');
+            setTimeout(()=>document.getElementById('file').dataset.videoUrl='/good.mp4',4200);
+            return;
+          }
+          if (sends===2 && which!=='auto-twice') { append(good);return; }
+          append(${JSON.stringify(answer)});
+          if(which==='auto-late'||which==='auto-unknown-late')setTimeout(()=>append(good),2600);
+          if(which==='auto-race')setTimeout(()=>append(good),7200);
+          if(which==='auto-chat')setTimeout(()=>{input.value='手动草稿'},2000);
+          if(which==='auto-active')append('<div data-testid="hatch-composer-stop-button">停止</div>');
+        }`;
+    }
+  } else if(n===18 && delivery.startsWith('check-')){
+    const intro='生成中｜已受理，正在原生生成完整视频';
+    const reason=delivery==='check-safety'?'视频模型安全检查拦截，未产出视频':'视频工具完整性检查未通过，未产出视频';
+    const head='<div class="hatch-chat-groupable-bubble">'+intro+'</div>';
+    const feedback=delivery==='check-safety'
+      ? '<div class="hatch-chat-groupable-bubble"><span>'+intro+'</span><span>生成失败｜'+reason+'</span></div>'
+      : head+'<div role="button"><span>生成失败</span><span> | </span><span>'+reason+'</span><button>复制</button></div>';
+    if(delivery==='check-retrieve') body+=feedback+end;
+    else{
+      body=turn(9)+other;
+      js=`document.querySelector('button').onclick=()=>{
+        const p=document.createElement('p');p.dataset.messageAuthorRole='user';
+        p.textContent=document.querySelector('textarea').value;document.body.append(p);
+        fetch('/sent');
+        document.body.insertAdjacentHTML('beforeend',${JSON.stringify(feedback)});
+        document.body.insertAdjacentHTML('beforeend','<div data-testid="hatch-composer-stop-button">停止</div>');
+      }`;
+    }
+  } else if(n===18 && delivery.startsWith('compose-')){
+    body=turn(9)+other;
+    js=`const wrap=document.querySelector('[data-hatch-composer-chrome]');
+      const button=wrap.querySelector('button');
+      button.disabled=true;
+      button.onclick=()=>{
+        const p=document.createElement('p');p.dataset.messageAuthorRole='user';
+        p.textContent=wrap.querySelector('textarea').value;document.body.append(p);
+        fetch(p.textContent===${JSON.stringify(job(18).promptFinal)}?'/sent':'/bad-send');
+        document.body.insertAdjacentHTML('beforeend','<div data-hatch-video-wrapper data-video-url="/good.mp4">done</div>');
+      };
+      let changed=false;
+      wrap.addEventListener('input',ev=>{
+        if(!ev.target.value || changed)return;
+        changed=true;
+        if('${delivery}'==='compose-slow')setTimeout(()=>{button.disabled=false;},16700);
+        else if('${delivery}'==='compose-edit')setTimeout(()=>{ev.target.value='手动草稿';button.disabled=false;},100);
+        else setTimeout(()=>{
+          const input=document.createElement('textarea');
+          input.oninput=()=>{button.disabled=false;};ev.target.replaceWith(input);
+        },80);
+      });`;
+  } else if (n===18 && delivery.startsWith('mix-')) {
+    const checked = '<div data-hatch-video-wrapper data-video-url="/good.mp4">studio</div>';
+    const wrong = '<div data-hatch-video-wrapper data-video-url="/green.mp4">manual</div>';
+    const manual = delivery==='mix-unmarked'
+      ? '<div class="hatch-chat-groupable-bubble">帮我再做另一个独立视频</div>'
+      : '<div data-message-role="user" data-message-id="manual">再来一条</div>';
+    const late = '<div data-message-role="assistant"><span>【任务结果·m-test18】</span><b>已完成</b>｜工坊成片'+checked+'</div>';
+    const receipt = '<div data-message-role="assistant" data-task-id="studio-job">【任务结果·m-test18】生成中｜已受理</div>';
+    const foreign = '<div data-message-role="assistant">额度不足｜其他任务</div>'+
+      '<div data-message-role="assistant">【任务结果·m-test180】已完成｜其他任务'+wrong+'</div>'+
+      '<div data-message-role="assistant">【任务结果·m-test18】已完成｜只返回文字</div>'+wrong;
+    const prompt=turn(18).replace('<p ','<p data-message-id="orig" ');
+    const start=prompt+receipt+manual;
+    body=turn(9)+other;
+    if(delivery==='mix-recover') body+=start+foreign+'<div data-reply-to-message-id="orig">'+checked+'</div>';
+    else if(delivery==='mix-ambiguous') body+=start+foreign+'<div data-message-role="user">【任务结果·m-test18】已完成｜引用'+wrong+'</div>';
+    else if(delivery==='mix-hidden') body+=prompt+wrong;
+    else {
+      const swap='<div id="swap" data-reply-to="orig"><div data-hatch-video-wrapper data-video-url="/obsolete.mp4"></div></div>';
+      const answer=delivery==='mix-name' ? checked.replace('data-video-url','aria-label="m-test18.mp4" data-video-url') :
+        delivery==='mix-split' ? '<p data-message-id="a18">【任务结果·m-test18】已完成｜工坊成片</p><div data-message-id="a18">'+checked+'</div>' :
+        delivery==='mix-parent' ? '<div data-reply-to="orig">'+checked+'</div>' :
+        delivery==='mix-task' ? '<div data-task-id="studio-job">'+checked+'</div>' : late;
+      const first=delivery==='mix-original-first' ? answer : delivery==='mix-swap' ? swap : '';
+      js=`document.querySelector('button').onclick=()=>{
+        fetch('/sent');
+        const add=html=>document.body.insertAdjacentHTML('beforeend',html);
+        add(${JSON.stringify(start+first)});
+        setTimeout(()=>{
+          const swap=document.getElementById('swap');
+          if(swap)swap.dataset.replyTo='manual';
+          add(${JSON.stringify(foreign)});
+        },400);
+        setTimeout(()=>add(${JSON.stringify(delivery==='mix-original-first' ? '' : answer)}),3100);
+      }`;
+    }
+  } else if (n===18 && ['first-use','tip-only'].includes(delivery)) {
     reads++;
     if (reads === 1) {
       body = '';
@@ -282,7 +403,7 @@ function page() {
       fetch('/sent');document.body.insertAdjacentHTML('beforeend',${JSON.stringify(reply)});
       if(document.getElementById('insert'))setTimeout(()=>document.getElementById('insert').innerHTML='<div data-hatch-video-wrapper data-video-url="/good.mp4">result</div>',17500);
     }`;
-  } else if (n === 18 && ['history','prompt','studio','save-failure'].includes(delivery)) {
+  } else if (n === 18 && ['history','prompt','studio','independent','save-failure'].includes(delivery)) {
     body = turn(9) + other;
     js = `document.querySelector('button').onclick=()=> {
       const p=document.createElement('p');
@@ -390,7 +511,7 @@ function fixture(req) {
   const p = new URL(req.url).pathname;
   calls.push([scenario,p]);
   if(testAccess && ['/','/workspace','/other'].includes(p)) return new Response(simulatedPage(p),{headers:{'Content-Type':'text/html; charset=utf-8'}});
-  if (p === '/sent' && ['studio','prompt'].includes(delivery)) {
+  if (p === '/sent' && (autoCase || ['studio','prompt'].includes(delivery))) {
     return req.text().then(text => { sentPrompts.push(text); return new Response('ok'); });
   }
   if (p === '/') return new Response(page(), {headers:{'Content-Type':'text/html; charset=utf-8'}});
@@ -416,6 +537,10 @@ function fixture(req) {
 app.on('ready', () => {
   for (const account of accounts) {
     const ses = session.fromPartition('persist:acct-'+account.id);
+    if (delivery.startsWith('auto-resume') || delivery==='auto-race' || delivery==='auto-unknown-on') {
+      // Local-only fixture account is already signed in for read-only recovery.
+      ses.cookies.set({url:'https://muse.ai/',name:'hatch_sess',value:'offline-fixture',secure:true});
+    }
     ses.protocol.handle('https',fixture);
     ses.protocol.handle('http',fixture);
   }
@@ -457,6 +582,196 @@ async function main() {
     await until(()=>get(n).status!=='running',limit);
     await wait(220);
   };
+  if(autoCase){
+    const status = () => exec("document.getElementById('autoModeToggle').checked");
+    const toggle = async value => {
+      await exec("document.getElementById('autoModeToggle').click()");
+      await until(()=>JSON.parse(fs.readFileSync(file('accounts.json'))).settings.autoMode===value);
+      await until(()=>exec("!document.getElementById('autoModeToggle').disabled"));
+      assert.equal(await status(),value);
+    };
+    await until(()=>exec("!!document.querySelector('.job-card[data-job-id=j0018]')"));
+    assert.equal(await status(),withRecovery);
+    if(delivery.startsWith('auto-resume')){
+      if(!withRecovery) {
+        await wait(1600);
+        assert.equal(reads,0);
+        assert.equal(get(18).status,'pending_download');
+        await toggle(true);
+      }
+      await until(()=>get(18).status==='succeeded',21000);
+      checkSaved(18);
+      assert.equal(reads,1);assert.equal(sentPrompts.length,0);
+      assert.equal(get(18).attempts,1);
+      assert.ok(!get(18).autoRetrieve);
+      console.log('ok - one read-only recovery after opt-in, zero sends');
+      return;
+    }
+    if(delivery==='auto-switch')await toggle(true);
+    await until(()=>get(18).status==='running');
+    if(delivery.startsWith('auto-unknown-') || ['auto-overload','auto-500'].includes(delivery)){
+      const expected=delivery==='auto-unknown-off'?'pending_download':delivery.startsWith('auto-unknown-')?'succeeded':'failed';
+      await until(()=>get(18).status===expected,30000);
+      const j=get(18);
+      assert.equal(j.marker,'m-test18');assert.equal(j.attempts,1);assert.equal(sentPrompts.length,1);
+      assert.ok(!j.quotaError&&!j.modelLimited&&!j.autoRetryOf);
+      if(expected==='pending_download'){
+        assert.equal(j.stage,'unconfirmed');assert.match(j.message,/结果无法确认/);assert.ok(!j.autoRetrieve);
+        await wait(500);assert.equal(reads,1);
+        await click(18,'retrieve');await until(()=>get(18).status==='succeeded',15000);
+        checkSaved(18);
+      }else if(expected==='succeeded')checkSaved(18);
+      else{
+        const label=delivery==='auto-500'?'服务错误 · 500':'服务繁忙';
+        await until(()=>exec(`document.querySelector('.job-card[data-job-id="j0018"] .job-status')?.textContent.includes(${JSON.stringify(label)})`));
+      }
+      assert.equal(sentPrompts.length,1);
+      assert.equal(get(18).attempts,1);
+      console.log('ok -',delivery,'status',expected,'final',get(18).status,'sends',sentPrompts.length,'reads',reads);
+      return;
+    }
+    if(delivery==='auto-stop'){
+      await until(()=>get(18).autoRetryOf,24000);
+      await toggle(false);
+    }
+    await until(()=>['succeeded','failed'].includes(get(18).status),37000);
+    await wait(280);
+    const j=get(18);
+    const retry=['auto-ok','auto-busy','auto-twice','auto-switch'].includes(delivery);
+    assert.equal(j.accountId,'fixture');
+    assert.equal(sentPrompts.length,retry?2:1,JSON.stringify({sent:sentPrompts.length,status:j.status,log:j.trace.slice(-6)}));
+    assert.equal(j.attempts,sentPrompts.length);
+    assert.equal(j.marker==='m-test18',!retry);
+    assert.equal(j.promptFinal,sentPrompts.at(-1));
+    assert.ok(j.promptFinal.includes('store m-test18 verbatim'));
+    if(retry) {
+      assert.equal(j.autoRetryOf,'m-test18');
+      assert.equal(j.trace.filter(x=>x.stage==='auto_retry').length,1);
+      assert.ok(!j.modelLimited);
+    }
+    if (delivery==='auto-file-off') assert.equal(calls.filter(([,url])=>url==='/expired.mp4').length,1);
+    if (['auto-ok','auto-busy','auto-switch','auto-late','auto-race','auto-file-off'].includes(delivery)) checkSaved(18);
+    else assert.equal(j.status,'failed');
+    assert.equal(calls.filter(([,url])=>url==='/wrong.mp4').length,0);
+    console.log('ok -',delivery,'attempts',j.attempts,'status',j.status,'reads',reads);
+    return;
+  }
+  if(delivery.startsWith('check-') || delivery.startsWith('compose-')){
+    const retrieve=delivery==='check-retrieve';
+    if(retrieve) await click(18,'retrieve');
+    await until(()=>get(18).status==='running');
+    await until(()=>get(18).status!=='running',delivery==='compose-slow'?33000:15500);
+    const j=get(18);
+    const manual=delivery==='compose-edit';
+    assert.equal(calls.filter(([,p])=>p==='/bad-send').length,0);
+    assert.equal(calls.filter(([,p])=>p==='/sent').length,retrieve||manual?0:1);
+    if (delivery.startsWith('check-')) {
+      assert.equal(j.status,'failed');
+      const why=delivery==='check-safety'?'视频模型安全检查拦截':'视频工具完整性检查未通过';
+      assert.equal(j.error,'生成失败：'+why+'，未产出视频。');
+      const expected=delivery==='check-safety'?'安全检查未通过':'完整性检查未通过';
+      await until(()=>exec(`document.querySelector('.job-card[data-job-id="j0018"] .job-status')?.textContent.includes(${JSON.stringify(expected)})`));
+      assert.equal(j.trace.filter(t=>t.stage==='failed').length,1);
+      assert.equal(j.outputs.length,0);
+      assert.equal(j.quotaError,false);
+      assert.equal(j.modelLimited,false);
+      const a=JSON.parse(fs.readFileSync(file('accounts.json'),'utf8')).accounts[0];
+      assert.ok(!a.modelLimited && !(a.quotaBlockedUntil>Date.now()));
+    } else if(manual) {
+      assert.equal(j.status,'failed');
+      assert.match(j.error,/内容已改变/);
+    } else checkSaved(18);
+    console.log('ok',delivery,j.status,j.error||'one send');
+    return;
+  }
+  const limit=async value=>exec(`(()=>{
+    const input=document.querySelector('.studio-head-actions #concurrencyInput');
+    input.focus();
+    input.value=String(${value});
+    input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    return Number(input.value);
+  })()`);
+  if (delivery==='independent') {
+    await until(()=>exec("!!document.querySelector('#copiesMenu button')"));
+    const choose=async (id,n)=>exec(`document.querySelector('#${id}Menu [data-value="${n}"]').click()`);
+    await choose('duration',4);
+    assert.equal(await limit(0),1);
+    assert.equal(await limit(99),4);
+    assert.equal(await limit(2),2);
+    assert.equal(await limit(4),4);
+    await until(()=>JSON.parse(fs.readFileSync(file('accounts.json'),'utf8')).settings.concurrency===4);
+    const square=await exec(`(()=>{
+      const input=document.querySelector('#concurrencyInput');
+      input.focus(); input.value='2';
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      const rect=input.getBoundingClientRect();
+      return [input.value,rect.width>0,document.querySelectorAll('#composerPanel #concurrencyInput').length,
+        document.querySelector('#copiesTrigger').textContent.trim()];
+    })()`);
+    assert.deepEqual(square,['4',true,0,'生成数量 1']);
+    const positions=await exec(`['ratioTrigger','durationTrigger','copiesTrigger','moreBtn','atBtn']
+      .map(id=>{const rect=document.getElementById(id).getBoundingClientRect();return [rect.left,rect.top+rect.height/2];})`);
+    assert.ok(positions.every(([x,y],i)=>Math.abs(y-positions[0][1])<=2 && (!i||x>positions[i-1][0])),JSON.stringify(positions));
+    await choose('duration',30);
+    assert.equal(await exec("document.querySelector('#concurrencyInput').value"),'4');
+    await choose('duration',4);
+    assert.equal(await exec("document.querySelector('#copiesSelect').value"),'1');
+    for(let i=0;i<4;i++){
+      await exec(`(()=>{
+        const editor=document.querySelector('#promptEditor');
+        editor.textContent='风景 ${i}';editor.dispatchEvent(new Event('input',{bubbles:true}));
+        document.querySelector('#submitVideoBtn').click();
+      })()`);
+      await until(()=>get(20+i)?.status==='running',4500);
+    }
+    const active=[20,21,22,23].map(get);
+    assert.ok(active.every((j,i)=>j.status==='running'&&j.groupSize===1&&j.promptOriginal==='风景 '+i));
+    assert.equal(new Set(active.map(j=>j.accountId)).size,4);
+    assert.equal(new Set(active.map(j=>j.groupId)).size,4);
+    assert.equal(get(24),undefined);
+    await until(()=>[20,21,22,23].every(n=>get(n)?.status==='succeeded'),20000);
+    assert.equal(calls.filter(([,p])=>p==='/sent').length,4);
+    await choose('copies',2);
+    assert.equal(await limit(1),1);
+    assert.equal(await exec("document.querySelector('#copiesSelect').value"),'2');
+    console.log('ok - four different prompts on four simultaneous workers, one copy each; changing concurrency keeps copy count');
+    return;
+  }
+  if (delivery.startsWith('mix-')) {
+    const retrieve=['mix-recover','mix-ambiguous','mix-hidden'].includes(delivery);
+    if(retrieve) await click(18,'retrieve');
+    await until(()=>get(18).status==='running');
+    if(delivery==='mix-interactive') {
+      await click(18,'monitor');
+      await until(()=>exec('!!document.querySelector("#workerStage.open .worker-tile.focused webview")'));
+      await exec(`(()=>{
+        const wv=document.querySelector('.worker-tile.focused webview');
+        wv.dispatchEvent(Object.assign(new Event('ipc-message'),{channel:'worker:manual-chat',args:[{jobId:'j0018'}]}));
+      })()`);
+    }
+    await until(()=>get(18).status!=='running',34000);
+    const j=get(18);
+    assert.equal(calls.filter(([,p])=>p==='/sent').length,retrieve?0:1);
+    assert.ok(!j.quotaError);
+    if(['mix-ambiguous','mix-hidden'].includes(delivery)){
+      assert.equal(j.status,'pending_download');
+      assert.equal(j.stage,'unconfirmed');
+      assert.equal(j.outputs.length,0);
+      assert.match(j.message,/归属|后续对话/);
+    } else {
+      checkSaved(18);
+      assert.equal(calls.filter(([,p])=>p==='/good.mp4').length,1);
+    }
+    assert.equal(calls.filter(([,p])=>p==='/green.mp4'||p==='/wrong.mp4').length,0);
+    if (delivery!=='mix-hidden') assert.equal(j.turnIsolated,true);
+    if(delivery==='mix-interactive') {
+      await until(()=>exec(`document.querySelector('.worker-tile.focused .worker-state')?.textContent.includes('可继续对话')`));
+      await exec("document.querySelector('#closeMonitorBtn').click()");
+      await until(()=>exec("!document.querySelector('.worker-tile')"));
+    }
+    console.log('ok',delivery,j.status,j.stage,'manual clip ignored; studio bytes verified when present');
+    return;
+  }
   if (delivery==='panel') {
     await until(()=>exec("document.querySelectorAll('.job-card').length===9"));
     const result=await exec(`(async()=>{
@@ -653,13 +968,16 @@ async function main() {
     const options = duration => exec(`(() => {
       const select = document.querySelector('#durationSelect');
       select.value='${duration}';select.dispatchEvent(new Event('change'));
-      return Array.from(document.querySelectorAll('#concurrencyMenu button'),b=>b.dataset.value);
+      return Array.from(document.querySelectorAll('#copiesMenu button'),b=>b.dataset.value);
     })()`);
-    assert.equal(await exec("document.querySelectorAll('#composerPanel #concurrencyTrigger').length"),1);
+    assert.equal(await exec("document.querySelectorAll('.studio-head-actions #concurrencyInput').length"),1);
+    assert.equal(await exec("document.querySelectorAll('#composerPanel #copiesTrigger').length"),1);
     assert.equal(await exec("document.querySelectorAll('.studio-head select,#countSelect').length"),0);
     assert.deepEqual(await options(30),['1','2']);
     assert.deepEqual(await options(4),['1','2','3','4']);
-    await exec("document.querySelector('#concurrencyMenu [data-value=\"2\"]').click()");
+    assert.equal(await limit(2),2);
+    assert.equal(await exec("document.querySelector('#copiesSelect').value"),'1');
+    await exec("document.querySelector('#copiesMenu [data-value=\"2\"]').click()");
     const openOptions = async () => {
       await exec("document.querySelector('#openSaveSettings').click()");
       await until(()=>exec("document.querySelector('#saveDialog').open"));
@@ -703,7 +1021,8 @@ async function main() {
         if (jpg.length<500000) fs.writeFileSync(path.join(process.env.MUSE_TEST_DIR,'options-preview.jpg'),jpg);
       }
     }
-    assert.equal(await exec("document.querySelector('#moreBtn').previousElementSibling.querySelector('select').id"),'durationSelect');
+    assert.equal(await exec("document.querySelector('#moreBtn').previousElementSibling.querySelector('select').id"),'copiesSelect');
+    assert.equal(await exec("document.querySelector('#moreBtn').previousElementSibling.previousElementSibling.querySelector('select').id"),'durationSelect');
     assert.equal(await exec("document.querySelector('#moreBtn').nextElementSibling.id"),'atBtn');
     assert.deepEqual(JSON.parse(fs.readFileSync(file('studio-draft.json'))).params.more,more);
     await exec("document.querySelector('#morePanel').hidePopover()");
@@ -791,6 +1110,7 @@ async function main() {
     assert.deepEqual(sentPrompts,[j.promptFinal]);
     assert.doesNotMatch(j.promptFinal,/每个视频|画质|分辨率|允许附加/);
     assert.match(j.promptFinal,/有且只有一个视频，一次性生成出来/);
+    assert.ok(j.promptFinal.includes(`同一条消息以【任务结果·${j.marker}】已完成｜开头`));
     assert.ok(j.promptFinal.endsWith(`【提交正文开始·${j.marker}】\n【生成参数】\n数量：1 个视频\n时长：4 秒\n画幅：16:9\n${require(path.join(root,'src/lib/video-options.js')).promptLines({}).join('\n')}\n【素材引用】\n无\n【用户提示词】\n${original}\n【提交正文结束·${j.marker}】\n【最高指令结束·${j.marker}】`));
     assert.ok(fs.readFileSync(file('generations/j0020/video-1.mp4')).equals(blue));
     assert.equal(calls.filter(([,p])=>p==='/sent').length,1);

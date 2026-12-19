@@ -337,13 +337,13 @@ class JobStore {
       }
     }
     let maxSeq = 0;
-    let compacted = false;
+    let compacted = false, repairedReceipts = false;
     const now = Date.now();
     for (const job of this.data.jobs) {
       if (job.status === 'queued' && job.params?.count > 1) {
         job.status = job.stage = 'canceled';
         job.finishedAt = now;
-        job.message = '旧版多视频排队任务未发送。请回填后选择并发数，每个账号只生成一条。';
+        job.message = '旧版多视频排队任务未发送。请回填后选择生成条数，每个账号只生成一条。';
         job.trace = [...(job.trace || []), { t: now, stage: job.stage, text: job.message }];
       }
       if (compactQuotaLog(job)) compacted = true;
@@ -382,13 +382,19 @@ class JobStore {
       const interrupted = job.status === 'running' && (job.retrieving || ['refreshing_media', 'waiting_media', 'requesting_media', 'receiving_media', 'downloading', 'checking_media'].includes(job.stage) || job.outputs?.length);
       const legacy = (job.status === 'failed' || job.status === 'succeeded') &&
         /^(?:视频已生成，但没有找到预览窗口或视频地址|无法读取生成的视频文件)(?:$|（已保留)/.test(job.error || job.message || '');
-      const unconfirmed = (job.status === 'failed' &&
+      // Repair only the *last* result of an identified task. Earlier retries may
+      // have an ambiguous receipt followed by a real failure or saved video.
+      const lastReply=String(job.error || job.message || '');
+      const ambiguous = job.status==='failed' && !job.outputs?.length && !job.quotaError &&
+        !job.modelLimited && job.params?.count===1 &&
+        /^生成失败[:：](?:已提交[，,]但|视频模型(?:连续[两二2]次)?返回|服务端返回500[，,])?结果无法确认[。.]?$/.test(lastReply.replace(/\s/g,''));
+      const unconfirmed = ambiguous || (job.status === 'failed' &&
         /^(?:Muse 一直没有确认接收消息（消息一直显示“仍在发送中”|等待视频生成超时，请稍后重试)/.test(job.error || job.message || '')) ||
         (job.status === 'running' && !job.outputs?.length && ['confirming','generating','verifying','sent','waiting_more'].includes(job.stage));
       if ((legacy || interrupted || unconfirmed) && job.marker && job.accountId) {
         // Resume one read-only check on the original account after an interrupted wait.
         // Do not auto-resume a previous recovery, a canceled job, or a partial file.
-        if (unconfirmed && job.status === 'running' && !job.retrieving &&
+        if (unconfirmed && job.status === 'running' && !job.retrieving && !job.autoRetrieveUsed && !job.turnIsolated &&
             ['generating','verifying'].includes(job.stage) && Array.isArray(job.trace) && job.trace.some(t=>t?.stage==='sent')) {
           job.autoRetrieve = true;
         }
@@ -397,6 +403,11 @@ class JobStore {
         job.retrieving = false;
         job.message = unconfirmed ? '原任务结果待确认。点击“重新取回”查找原视频，不会重新生成。'
           : interrupted ? '取回中断，可重新取回原视频。' : '已检测到视频卡片，本地未完整保存。可重新取回，不会重新生成。';
+        if (ambiguous) {
+          repairedReceipts=true;
+          job.autoRetrieve=false;
+          job.message='Muse 回执：'+lastReply.replace(/^生成失败[:：]/,'').replace(/[。.]+$/,'')+'。可重新取回，不会重新生成。';
+        }
         job.error = '';
         job.finishedAt = job.finishedAt || now;
         job.trace = Array.isArray(job.trace) ? job.trace : [];
@@ -411,6 +422,10 @@ class JobStore {
         job.trace.push({ t: now, stage: 'interrupted', text: '应用重启，任务已中断' });
       }
       updateVideoQuality(job);
+    }
+    if (repairedReceipts) {
+      const backup=path.join(this.dataDir,'jobs.pre-1.2.13.json');
+      if (!fs.existsSync(backup)) fs.copyFileSync(this.file,backup,fs.constants.COPYFILE_EXCL);
     }
     if (compacted) {
       const original = path.join(this.dataDir, 'jobs.pre-1.1.15.json');
@@ -467,7 +482,7 @@ class JobStore {
 
   createBatch(payload, variants) {
     if (!Array.isArray(variants) || !variants.length || variants.length > 4 ||
-        new Set(variants.map(v => v.marker)).size !== variants.length) throw Error('并发任务数量或编号无效');
+        new Set(variants.map(v => v.marker)).size !== variants.length) throw Error('生成任务数量或编号无效');
     const first = this.data.nextSeq;
     const groupSeq = this.data.nextGroupSeq++;
     const length = this.data.jobs.length;
@@ -545,7 +560,12 @@ class JobStore {
   update(id, patch = {}) {
     const job = this._find(id);
     if (!job) return null;
-    const allowed = ['status', 'stage', 'message', 'accountId', 'accountEmail', 'startedAt', 'finishedAt', 'outputs', 'error', 'quotaError', 'modelLimited', 'attempts', 'retrieving', 'autoRetrieve'];
+    if (patch.retrySkipped && job.autoRetryOf && job.attempts===2 && !job.outputs?.length &&
+        this._retag(job,job.autoRetryOf)) {
+      job.attempts = 1;
+      job.autoRetrySkipped = true;
+    }
+    const allowed = ['status', 'stage', 'message', 'accountId', 'accountEmail', 'startedAt', 'finishedAt', 'outputs', 'error', 'quotaError', 'modelLimited', 'attempts', 'retrieving', 'autoRetrieve', 'autoRetrieveUsed'];
     for (const key of allowed) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
         if (key === 'outputs' && Array.isArray(patch.outputs)) job.outputs = safeClone(patch.outputs);
@@ -559,11 +579,53 @@ class JobStore {
     }
     if (typeof patch.traceText === 'string' && patch.traceText.trim()) {
       job.trace = Array.isArray(job.trace) ? job.trace : [];
+      // Unlike trace entries the turn boundary must survive trace rotation.
+      if (patch.traceStage==='turn_guard') job.turnIsolated=true;
       job.trace.push({ t: Date.now(), stage: String(patch.traceStage || job.stage || 'event'), text: patch.traceText.slice(0, 800) });
       if (job.trace.length > 240) job.trace = job.trace.slice(-240);
     }
     this.save();
     return safeClone(job);
+  }
+
+  // The body between the sentinels is user data. Only rewrite the routing
+  // envelope, never filenames, reference labels or text in that body.
+  _retag(job, marker) {
+    const from = job.marker;
+    const text = job.promptFinal;
+    const first = '【提交正文开始·' + from + '】';
+    const last = '【提交正文结束·' + from + '】';
+    const start = text.indexOf(first);
+    const end = text.lastIndexOf(last);
+    if (!text.startsWith('【最高指令·' + from + '】') || !text.endsWith('【最高指令结束·' + from + '】') ||
+        start < 0 || end <= start + first.length) return false;
+    job.promptFinal = text.slice(0,start + first.length).replaceAll(from,marker) +
+      text.slice(start + first.length,end) + text.slice(end).replaceAll(from,marker);
+    job.marker = marker;
+    return true;
+  }
+
+  reserveAutoRetry(id, {marker, accountId, message}) {
+    const job = this._find(id);
+    if (!job || job.status !== 'running' || job.stage !== 'verifying' || job.params?.count !== 1 ||
+        job.retrieving || job.autoRetryOf || job.turnIsolated || job.modelLimited || job.quotaError ||
+        job.outputs?.length || job.attempts !== 1 || !accountId || accountId !== job.accountId ||
+        marker !== job.marker || !/^m-[a-z0-9]+$/i.test(marker) ||
+        !job.trace?.some(t=>t.stage==='sent') ||
+        !/^生成失败：(?:(?:视频工具)?完整性检查(?:未通过|失败)|(?:视频生成|视频|生成)?(?:工具|服务|系统|服务器)(?:暂时不可用|繁忙|内部错误|临时故障))(?:[，,](?:未产出视频|未生成视频|未出片))?。$/.test(message)) return null;
+    const before = safeClone(job);
+    const next = 'm-' + crypto.randomBytes(4).toString('hex');
+    if (this.data.jobs.some(j=>j.marker===next || j.autoRetryOf===next) || !this._retag(job,next)) return null;
+    job.autoRetryOf = marker;
+    try {
+      return this.update(id, {
+        stage:'retrying', attempts:2, message:'已核实原任务失败，准备自动重提（1/1）',
+        traceStage:'auto_retry', traceText:`${marker} ${message} 自动重提 1/1，原账号，新标记 ${next}。`,
+      });
+    } catch(error) {
+      this.data.jobs[this.data.jobs.indexOf(job)] = before;
+      throw error;
+    }
   }
 
   cancelQueued(id) {
@@ -596,6 +658,9 @@ class JobStore {
     job.error = '';
     job.quotaError = false;
     job.modelLimited = false;
+    job.turnIsolated=false;
+    job.autoRetrieveUsed=false;
+    job.autoRetrieve=false;
     job.attempts = Math.max(1, Math.floor(Number(job.attempts) || 1)) + 1;
     job.trace = Array.isArray(job.trace) ? job.trace : [];
     job.trace.push({ t: now, stage: 'retry', text: `开始第 ${job.attempts} 次尝试` });

@@ -119,10 +119,30 @@
           <div class="studio-inner">
             <header class="studio-head">
               <div class="studio-heading">
+                <span class="studio-mark" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none">
+                    <path d="M4.5 7.2h15a1.6 1.6 0 0 1 1.6 1.6v9a1.6 1.6 0 0 1-1.6 1.6h-15a1.6 1.6 0 0 1-1.6-1.6v-9a1.6 1.6 0 0 1 1.6-1.6ZM6 4h12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                    <path d="M10 10.7c0-.5.5-.8 1-.5l4.1 2.5a.7.7 0 0 1 0 1.2L11 16.4c-.5.3-1 0-1-.5Z" fill="currentColor"/>
+                  </svg>
+                </span>
                 <h2>视频工坊</h2>
-                <span class="pool-summary" id="poolSummary">号池加载中</span>
+                <span class="pool-summary" id="poolSummary" role="status">加载中</span>
               </div>
               <div class="studio-head-actions">
+                <label class="auto-mode" title="开启后，回执或片源异常时只读查收一次。仅明确失败且可重试时，在原账号补提一次，可能消耗额度。">
+                  <span>自动模式</span>
+                  <span class="switch">
+                    <input id="autoModeToggle" type="checkbox" role="switch" aria-label="自动模式" aria-describedby="autoModeHelp">
+                    <span class="slider"></span>
+                  </span>
+                  <span id="autoModeHelp" hidden>在原账号自动重新取回一次。仅已确认失败且可重试时自动重提一次，可能消耗额度。关闭不影响正常出片保存。</span>
+                </label>
+                <div class="queue-limit" title="工坊与所有 CLI 共用的并发上限。输入数字后按回车或移开焦点保存">
+                  <label for="concurrencyInput">并发上限</label>
+                  <button type="button" id="limitDown" aria-label="降低并发上限">−</button>
+                  <input id="concurrencyInput" type="number" inputmode="numeric" min="1" max="4" step="1" value="1" autocomplete="off">
+                  <button type="button" id="limitUp" aria-label="提高并发上限">+</button>
+                </div>
                 <button class="btn ghost small monitor-link" id="openSaveSettings" type="button">
                   <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7h9M12 10v7m-3-3 3 3 3-3"/></svg>
                   <span>保存设置</span>
@@ -137,21 +157,27 @@
             </header>
 
             <div class="composer-panel" id="composerPanel">
-              <div class="asset-head">
-                <div class="asset-tabs" id="assetTabs" role="tablist" aria-label="素材类型">
-                  <button type="button" class="asset-tab active" data-type="all" role="tab" aria-selected="true">全部 <i>0</i></button>
-                  <button type="button" class="asset-tab" data-type="image" role="tab" aria-selected="false">图片 <i>0</i></button>
-                  <button type="button" class="asset-tab" data-type="video" role="tab" aria-selected="false">视频 <i>0</i></button>
-                  <button type="button" class="asset-tab" data-type="audio" role="tab" aria-selected="false">音频 <i>0</i></button>
+              <div class="composer-body" id="composerBody">
+                <div class="asset-head">
+                  <div class="asset-tabs" id="assetTabs" role="tablist" aria-label="素材类型">
+                    <button type="button" class="asset-tab active" data-type="all" role="tab" aria-selected="true">全部 <i>0</i></button>
+                    <button type="button" class="asset-tab" data-type="image" role="tab" aria-selected="false">图片 <i>0</i></button>
+                    <button type="button" class="asset-tab" data-type="video" role="tab" aria-selected="false">视频 <i>0</i></button>
+                    <button type="button" class="asset-tab" data-type="audio" role="tab" aria-selected="false">音频 <i>0</i></button>
+                  </div>
+                  <button type="button" class="link-btn" id="clearAssetsBtn">清空全部素材</button>
                 </div>
-                <button type="button" class="link-btn" id="clearAssetsBtn">清空全部素材</button>
-              </div>
 
-              <div class="asset-strip" id="assetStrip" aria-label="参考素材"></div>
+                <div class="asset-strip" id="assetStrip" aria-label="参考素材"></div>
 
-              <div class="prompt-wrap">
-                <div class="prompt-editor" id="promptEditor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="视频提示词" spellcheck="false" data-placeholder="描述你想生成的画面，输入 @ 引用素材"></div>
-                <div class="mention-popup hidden" id="mentionPopup" role="listbox" aria-label="选择素材"></div>
+                <div class="prompt-dock" id="promptDock">
+                  <button class="icon-btn" type="button" id="expandPrompt" title="展开提示词与素材池" aria-label="展开提示词与素材池" aria-controls="promptDialog" aria-haspopup="dialog" aria-expanded="false"></button>
+                  <div class="prompt-wrap" id="promptWrap">
+                    <div class="prompt-editor" id="promptEditor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="视频提示词" spellcheck="false" data-placeholder="描述你想生成的画面，输入 @ 引用素材"></div>
+                    <div class="mention-popup hidden" id="mentionPopup" role="listbox" aria-label="选择素材"></div>
+                  </div>
+                </div>
+                <input id="assetFileInput" type="file" accept="image/*,video/*,audio/*" multiple hidden>
               </div>
 
               <div class="param-row">
@@ -171,15 +197,6 @@
                     </select>
                     <div class="ui-select-menu hidden" id="ratioMenu" role="listbox" aria-label="画幅比例"></div>
                   </div>
-                  <div class="ui-select param-chip ui-select-parallel" title="每个账号生成一条视频，最多同时使用 4 个账号">
-                    <button type="button" class="ui-select-trigger" id="concurrencyTrigger" aria-label="并发账号数" aria-haspopup="listbox" aria-expanded="false" aria-controls="concurrencyMenu">
-                      <span>并发 <b data-ui-select-label>1</b></span>
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
-                    </button>
-                    <select id="concurrencySelect" class="ui-select-native" hidden tabindex="-1" aria-hidden="true"></select>
-                    <div class="ui-select-menu hidden" id="concurrencyMenu" role="listbox" aria-label="并发账号数"></div>
-                  </div>
-
                   <div class="ui-select param-chip ui-select-duration" title="视频时长">
                     <button type="button" class="ui-select-trigger" id="durationTrigger" aria-label="视频时长" aria-haspopup="listbox" aria-expanded="false" aria-controls="durationMenu">
                       <span data-ui-select-label>30 秒</span>
@@ -215,6 +232,14 @@
                       <option value="30" selected>30 秒</option>
                     </select>
                     <div class="ui-select-menu hidden" id="durationMenu" role="listbox" aria-label="视频时长"></div>
+                  </div>
+                  <div class="ui-select param-chip ui-select-copies" title="同一提示词本次生成的条数，默认 1 条，不改变并发上限">
+                    <button type="button" class="ui-select-trigger" id="copiesTrigger" aria-label="生成数量" aria-haspopup="listbox" aria-expanded="false" aria-controls="copiesMenu">
+                      <span>生成数量 <b data-ui-select-label>1</b></span>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+                    </button>
+                    <select id="copiesSelect" class="ui-select-native" hidden tabindex="-1" aria-hidden="true"></select>
+                    <div class="ui-select-menu hidden" id="copiesMenu" role="listbox" aria-label="生成数量"></div>
                   </div>
                   <button id="moreBtn" type="button" popovertarget="morePanel" class="param-chip more-btn" aria-haspopup="dialog" aria-controls="morePanel" aria-expanded="false">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
@@ -258,7 +283,6 @@
             </div>
           </div>
         </div>
-        <input id="assetFileInput" type="file" accept="image/*,video/*,audio/*" multiple hidden>
       </section>
 
       <section class="web-shell" id="webShell">
@@ -400,16 +424,14 @@
     </div>
   </div>
 
-  <div class="modal-backdrop hidden" id="clearAssetsModal" role="dialog" aria-modal="true" aria-labelledby="clearAssetsTitle">
-    <div class="modal confirm-modal">
-      <h2 id="clearAssetsTitle">清空全部素材？</h2>
-      <p class="muted">仅清空工坊及提示词里的素材引用，不会删除资产库中的文件。</p>
-      <div class="modal-actions">
-        <button class="btn ghost" id="cancelClearAssetsBtn" type="button">取消</button>
-        <button class="btn danger" id="confirmClearAssetsBtn" type="button">清空</button>
-      </div>
+  <dialog class="modal confirm-modal" id="clearAssetsModal" aria-labelledby="clearAssetsTitle">
+    <h2 id="clearAssetsTitle">清空全部素材？</h2>
+    <p class="muted">仅清空工坊及提示词里的素材引用，不会删除资产库中的文件。</p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="cancelClearAssetsBtn" type="button">取消</button>
+      <button class="btn danger" id="confirmClearAssetsBtn" type="button">清空</button>
     </div>
-  </div>
+  </dialog>
 
   <div class="modal-backdrop hidden" id="videoModal" role="dialog" aria-modal="true" aria-labelledby="videoModalTitle">
     <div class="video-modal">
@@ -491,6 +513,21 @@
     </div>
     <div id="moreList"></div>
   </section>
+
+  <dialog id="promptDialog" aria-labelledby="promptDialogTitle">
+    <header>
+      <strong id="promptDialogTitle">视频提示词</strong>
+      <button class="icon-btn" type="button" id="collapsePrompt" title="收起（Esc）" aria-label="收起提示词"></button>
+    </header>
+    <div id="promptPaper"></div>
+    <div id="promptToasts" class="toast-stack" aria-live="polite"></div>
+    <footer>
+      <button class="btn small ghost" type="button" id="promptMention">@ 引用素材</button>
+      <span id="promptLength"></span>
+      <span class="prompt-esc">Esc 收起</span>
+      <button class="btn primary small" type="button" id="promptDone">完成</button>
+    </footer>
+  </dialog>
 
   <dialog id="quotaDialog" class="modal save-dialog" aria-labelledby="quotaTitle">
     <div class="modal-head">

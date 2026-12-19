@@ -38,6 +38,7 @@ function parse({args,input,cwd}) {
   const def=schema.commands[cmd], o=Object.create(null);
   const pos=def.positional.replace('?','');
   function set(key,v) {
+    if (key==='concurrency') throw fault('READ_ONLY_SETTING','并发上限只读。只能在视频工坊右上角调整。');
     check((pos && key===pos)||def.options.includes(key)||schema.globalOptions.includes(key),'不支持此参数：'+key);
     if(schema.repeatable.includes(key)) {
       const values=Array.isArray(v)?v:[v];
@@ -48,7 +49,7 @@ function parse({args,input,cwd}) {
     check(!own(o,key),'请勿重复传入 '+key);
     check(['string','boolean','number'].includes(typeof v),'错误的参数类型：'+key);
     if(schema.flags.includes(key)) v=boolean(v,key);
-    else if(!['count','limit','offset','timeout','duration','index','concurrency','bgm','subtitles','auto-login','id'].includes(key)) check(typeof v==='string',key+' 须为字符串');
+    else if(!['count','limit','offset','timeout','duration','index','bgm','subtitles','auto-login','id'].includes(key)) check(typeof v==='string',key+' 须为字符串');
     o[key]=v;
   }
   for(const [k,v] of Object.entries(obj)) set(k,v);
@@ -66,7 +67,7 @@ function parse({args,input,cwd}) {
   }
   if(pos && !def.positional.endsWith('?')) check(o[pos]!=null && String(o[pos]).trim(),'缺少 '+pos);
   if(def.options.includes('yes')) check(o.yes===true,'该操作要求显式确认 --yes','CONFIRM_REQUIRED');
-  for(const [key,min,max] of [['timeout',1,86400],['limit',1,500],['offset',0,1000000],['duration',4,30],['count',1,4],['concurrency',1,4],['index',1,99]]) {
+  for(const [key,min,max] of [['timeout',1,86400],['limit',1,500],['offset',0,1000000],['duration',4,30],['count',1,4],['index',1,99]]) {
     if(own(o,key)) o[key]=integer(o[key],min,max,key);
   }
   if(own(o,'agent')) check(label(o.agent),'Agent 名称应为 1–36 个字母、中文、数字、空格或 . _ - ( )');
@@ -139,7 +140,13 @@ function textFile(file,reader,max=512*1024){
   return reader(file);
 }
 function createRouter(ctx) {
-  const {jobs,assets,accounts,dir,call,window:win,resolveGenerationFile,readTextFileAuto,importAccounts}=ctx;
+  const {jobs,assets,accounts,dir,call:desktop,window:win,resolveGenerationFile,readTextFileAuto,importAccounts}=ctx;
+  async function call(command,params) {
+    const result=await desktop(command,params);
+    const denied=result?.concurrencyError;
+    if(denied) throw fault('CONCURRENCY_LIMIT',denied.reason,4,denied);
+    return result;
+  }
   const get=id=>{
     const job=jobs.get(id);
     check(job,'找不到任务 '+id,'NOT_FOUND',4);
@@ -176,21 +183,23 @@ function createRouter(ctx) {
   }
   async function wait(ids,timeout,closed,extra,collect=false) {
     const checked=new Set(ids.filter(id=>get(id).retrieving));
+    const autoRead = j => collect && accounts?.getSettings().autoMode === true &&
+      j.status==='pending_download' && !j.autoRetrieveUsed && !j.turnIsolated;
     const deadline=Date.now()+(timeout||1200)*1000;
     while(!closed()){
       const current=ids.map(get);
       for(const j of current) if(j.retrieving) checked.add(j.id);
       if(current.every(j=>!['running','queued'].includes(j.status))) {
-        const pending=collect && current.find(j=>j.status==='pending_download' && !checked.has(j.id));
+        const pending=collect && current.find(j=>!checked.has(j.id) && autoRead(j));
         if(pending && Date.now()<deadline) {
           checked.add(pending.id);
           try {
             await enqueue(async()=>{
-              if(!closed() && Date.now()<deadline && get(pending.id).status==='pending_download')
-                await call('jobs retrieve',{id:pending.id});
+              if(!closed() && Date.now()<deadline && autoRead(get(pending.id)))
+                await call('jobs retrieve',{id:pending.id,automatic:true});
             });
           } catch(err) {
-            err.data=batch(ids,extra);
+            err.data={...batch(ids,extra),...err.data};
             throw err;
           }
           continue;
@@ -198,7 +207,10 @@ function createRouter(ctx) {
         const data=batch(ids,extra);
         if(data.jobs.every(j=>j.status==='succeeded' && j.outputs.length>=(j.params?.count||1) &&
             j.outputs.every(o=>o.path || (o.exportPath && fs.existsSync(o.exportPath))))) return data;
-        throw fault('TASK_INCOMPLETE','任务已停止等待，请查看各任务状态及错误。',6,data);
+        const message = collect && current.some(j=>j.status==='pending_download') && !accounts?.getSettings().autoMode
+          ? '自动模式已关闭。原任务待取回，可手动使用 jobs retrieve，不要重新提交。'
+          : '任务已停止等待，请查看各任务状态及错误。';
+        throw fault('TASK_INCOMPLETE',message,6,data);
       }
       if(Date.now()>=deadline) throw fault('TIMEOUT','等待超时，任务未取消。可继续使用 jobs wait。',5,batch(ids,extra));
       await delay(Math.min(500,Math.max(1,deadline-Date.now())));
@@ -302,12 +314,15 @@ function createRouter(ctx) {
       check(o.asset?.length,'需要至少一个 --asset 文件');
       return {assets:labeled(await materialize(assets,o,await prepareAssets(assets,o)))};
     }
-    if(cmd==='settings get') return accounts.getSettings();
+    if(cmd==='settings get'){
+      const {concurrency,configuredConcurrency}=await call('queue limit');
+      return {...accounts.getSettings(),concurrency,configuredConcurrency};
+    }
     if(cmd==='settings set'){
-      check(o.concurrency || own(o,'auto-login'),'请指定设置项');
-      const next=accounts.updateSettings({concurrency:o.concurrency,autoLogin:o['auto-login']});
-      await call('refresh');
-      return next;
+      check(own(o,'auto-login'),'请指定 --auto-login on 或 off');
+      const next=accounts.updateSettings({autoLogin:o['auto-login']});
+      const {concurrency,configuredConcurrency}=await call('refresh');
+      return {...next,concurrency,configuredConcurrency};
     }
     if(cmd.startsWith('save ')){
       const config=videoSave.load(dir);
