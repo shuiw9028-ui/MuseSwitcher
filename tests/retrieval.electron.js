@@ -1,7 +1,8 @@
 'use strict';
 // Offline Electron regression: real host, sandboxed webview, IPC & output files.
 // All web requests are answered by the local fixture. Use a disposable profile.
-const { app, BrowserWindow, session } = require('electron');
+const { app, BrowserWindow, session, ipcMain } = require('electron');
+if(process.env.MUSE_CLI_DISABLED==='1')ipcMain.handle('agent:list',()=>({agents:[]}));
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -23,6 +24,11 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const file = (name) => path.join(dir, name);
 const sample = fs.readFileSync(path.join(__dirname, 'fixture.mp4'));
 const blue = sample;
+const qualityCase=delivery==='quality'||delivery==='quality-swap';
+const previewVideo=qualityCase?require('node:child_process').execFileSync(
+  process.env.MUSE_FFMPEG||require(path.join(root,'src/lib/edit-media')).compiler(),
+  ['-loglevel','error','-i',path.join(__dirname,'fixture.mp4'),'-vf','scale=320:180','-an','-c:v','libx264','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'],
+  {windowsHide:true}):null;
 const green = fs.readFileSync(path.join(__dirname, 'second.mp4'));
 const square = fs.readFileSync(path.join(__dirname, 'square.mp4'));
 const loops = process.env.MUSE_TEST_LOOP_DIR
@@ -197,7 +203,7 @@ function page() {
     else {
       body=turn(9)+other;
       const reason=({'auto-safety':'视频模型安全检查拦截，未产出视频','auto-busy':'视频生成服务繁忙',
-        'auto-unknown-off':'视频模型连续两次返回结果无法确认','auto-unknown-on':'服务端返回500，结果无法确认',
+        'auto-unknown-retried':'视频已提交但结果无法确认，重试后仍无法确认','auto-unknown-off':'视频模型连续两次返回结果无法确认','auto-unknown-on':'服务端返回500，结果无法确认',
         'auto-unknown-late':'已提交，但结果无法确认。','auto-overload':'视频生成繁忙，请稍后再试。','auto-500':'服务端返回500，服务繁忙',
         'auto-quota':'额度不足','auto-refused':'无法生成此视频','auto-unsure':'未返回具体原因'})[delivery] ||
         '视频工具完整性检查未通过，未产出视频';
@@ -326,7 +332,7 @@ function page() {
         document.body.insertAdjacentHTML('beforeend','<p>【任务结果·m-test18】已完成｜视频已出</p><div data-hatch-video-wrapper>暂无地址</div>');
       }`;
     }else body=turn(18)+'<div data-hatch-video-wrapper data-video-url="/good.mp4"></div>';
-  } else if(n===18 && ['overtake','retryfast','transferring','retired','abortfetch'].includes(delivery)){
+  } else if(n===18 && ['quality','quality-swap','overtake','retryfast','transferring','retired','abortfetch'].includes(delivery)){
     body=turn(9)+other;
     js=`document.querySelector('button').onclick=()=>{
       fetch('/sent');
@@ -336,7 +342,13 @@ function page() {
       tile.setAttribute('data-hatch-video-wrapper','');tile.textContent='生成中';
       document.body.append(tile);
       const mode='${delivery}';
-      if(mode==='transferring'){
+      if(mode==='quality'){
+        tile.setAttribute('data-video-url','/thumb.mp4');
+        setTimeout(()=>tile.setAttribute('data-download-url','/full.mp4'),850);
+      }else if(mode==='quality-swap'){
+        tile.setAttribute('data-download-url','/thumb.mp4');
+        tile.setAttribute('data-video-url','/full.mp4');
+      }else if(mode==='transferring'){
         setTimeout(()=>tile.setAttribute('data-video-src','/stream.mp4'),2300);
       }else if(mode==='retryfast'){
         tile.setAttribute('data-video-url','/warming.mp4');
@@ -515,6 +527,8 @@ function fixture(req) {
     return req.text().then(text => { sentPrompts.push(text); return new Response('ok'); });
   }
   if (p === '/') return new Response(page(), {headers:{'Content-Type':'text/html; charset=utf-8'}});
+  if(qualityCase && p==='/thumb.mp4')return new Response(previewVideo,{headers:{'Content-Type':'video/mp4'}});
+  if(qualityCase && p==='/full.mp4')return wait(1400).then(()=>new Response(clipFor(scenario),{headers:{'Content-Type':'video/mp4'}}));
   if(p==='/slow.mp4')return wait(14000).then(()=>new Response('expired',{status:403}));
   if(p==='/obsolete.mp4')return wait(2100).then(()=>new Response(green,{headers:{'Content-Type':'video/mp4'}}));
   if(p==='/warming.mp4' && calls.filter(([,url])=>url===p).length<=3)return new Response('warming',{status:503});
@@ -610,20 +624,17 @@ async function main() {
     if(delivery==='auto-switch')await toggle(true);
     await until(()=>get(18).status==='running');
     if(delivery.startsWith('auto-unknown-') || ['auto-overload','auto-500'].includes(delivery)){
-      const expected=delivery==='auto-unknown-off'?'pending_download':delivery.startsWith('auto-unknown-')?'succeeded':'failed';
+      const expected=delivery==='auto-unknown-late'?'succeeded':'failed';
       await until(()=>get(18).status===expected,30000);
       const j=get(18);
       assert.equal(j.marker,'m-test18');assert.equal(j.attempts,1);assert.equal(sentPrompts.length,1);
-      assert.ok(!j.quotaError&&!j.modelLimited&&!j.autoRetryOf);
-      if(expected==='pending_download'){
-        assert.equal(j.stage,'unconfirmed');assert.match(j.message,/结果无法确认/);assert.ok(!j.autoRetrieve);
-        await wait(500);assert.equal(reads,1);
-        await click(18,'retrieve');await until(()=>get(18).status==='succeeded',15000);
-        checkSaved(18);
-      }else if(expected==='succeeded')checkSaved(18);
+      assert.ok(!j.quotaError&&!j.modelLimited&&!j.autoRetryOf&&!j.autoRetrieve);
+      if(expected==='succeeded')checkSaved(18);
       else{
-        const label=delivery==='auto-500'?'服务错误 · 500':'服务繁忙';
+        const label=['auto-500','auto-unknown-on'].includes(delivery)?'服务错误 · 500':delivery==='auto-overload'?'服务繁忙':'失败';
         await until(()=>exec(`document.querySelector('.job-card[data-job-id="j0018"] .job-status')?.textContent.includes(${JSON.stringify(label)})`));
+        assert.ok(await exec(`[...document.querySelectorAll('.job-card[data-job-id="j0018"] [data-action]')].some(b=>b.dataset.action==='retry'&&b.textContent.includes('重新生成'))&&!document.querySelector('.job-card[data-job-id="j0018"] [data-action="retrieve"]')`));
+        assert.equal(reads,1);
       }
       assert.equal(sentPrompts.length,1);
       assert.equal(get(18).attempts,1);
@@ -685,10 +696,12 @@ async function main() {
     return;
   }
   const limit=async value=>exec(`(()=>{
-    const input=document.querySelector('.studio-head-actions #concurrencyInput');
+    if(!document.querySelector('#preferencesDialog').open)document.querySelector('#openPreferences').click();
+    const input=document.querySelector('#preferencesDialog #concurrencyInput');
     input.focus();
     input.value=String(${value});
     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    document.querySelector('#closePreferences').click();
     return Number(input.value);
   })()`);
   if (delivery==='independent') {
@@ -701,10 +714,12 @@ async function main() {
     assert.equal(await limit(4),4);
     await until(()=>JSON.parse(fs.readFileSync(file('accounts.json'),'utf8')).settings.concurrency===4);
     const square=await exec(`(()=>{
+      document.querySelector('#openPreferences').click();
       const input=document.querySelector('#concurrencyInput');
       input.focus(); input.value='2';
       input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
       const rect=input.getBoundingClientRect();
+      document.querySelector('#closePreferences').click();
       return [input.value,rect.width>0,document.querySelectorAll('#composerPanel #concurrencyInput').length,
         document.querySelector('#copiesTrigger').textContent.trim()];
     })()`);
@@ -790,6 +805,7 @@ async function main() {
       click('.stat-failed');click('.reset-job-filter');checks.push(count('.job-card'));
       click('#historyNew');$('#historyName').value='片段二';click('#historyConfirm');
       await wait(()=>!$('#historyDialog').open&&count('.history-tab')===2);
+      if($('#historyTabs').lastElementChild!==$('#historyNew') || $('#historyNew').previousElementSibling.querySelector('.history-label').textContent!=='片段二')throw Error('new-file position');
       const old=$('.history-tab');
       old.click();await wait(()=>old.getAttribute('aria-pressed')==='true');
       checks.push(old.isConnected);
@@ -801,11 +817,26 @@ async function main() {
       const card='.account-card[data-id=fixture1]';
       click(card+' .acc-quota');
       checks.push($('#quotaDialog').open,$('#quotaAccount').textContent);
+      if(!$('#quotaConfirm').disabled)throw Error('empty tag selection');
+      click('#markTags [data-tag="生成失败"]');
+      click('#markTags [data-tag="取回异常"]');
+      click('#markLevels input[value="moderate"]');
+      $('#markCustom').value='继续观察';
+      click('#quotaConfirm');await wait(()=>!$('#quotaDialog').open);
+      if(!$(card+' .acc-quota').title.includes('生成失败、取回异常、继续观察'))throw Error('mark not saved');
+      click(card+' .acc-quota');
+      if(!$('#markLevels input[value="moderate"]').checked || $('#markCustom').value!=='继续观察')throw Error('not restored');
+      click('#markLevels input[value="severe"]');
+      click('#quotaConfirm');await wait(()=>!$('#quotaDialog').open);
+      if(!$(card).classList.contains('quota-empty')||$(card+' .acc-status').textContent!=='已暂停')throw Error('not paused');
+      click(card+' .acc-quota');click('#markClear');await wait(()=>!$('#quotaDialog').open);
+      click(card+' .acc-quota');
+      click('#markTags [data-tag="额度不足"]');
       click('#quotaConfirm');await wait(()=>!$('#quotaDialog').open);
       checks.push($(card).classList.contains('quota-empty'),$(card+' .acc-quota').textContent,$('.account-card.active').dataset.id);
       $(card).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
-      checks.push($('#quotaConfirm').textContent);
-      click('#quotaConfirm');await wait(()=>!$('#quotaDialog').open);
+      checks.push($('#markClear').textContent);
+      click('#markClear');await wait(()=>!$('#quotaDialog').open);
       checks.push($(card).classList.contains('quota-empty'));
       click('.account-card[data-id=fixture5] .acc-quota');
       checks.push($('#quotaAutomatic').textContent.includes('自动暂停至'));
@@ -813,7 +844,7 @@ async function main() {
       return checks;
     })()`);
     console.log('panel checks',JSON.stringify(result));
-    assert.deepEqual(result,[3,0,1,'j0015','已完成 2 / 3','true','8','清理 (1)',8,0,true,9,9,true,true,'未命名文件','片段一',9,true,'fixture1@example.invalid',true,'手动','fixture','解除手动标记',false,true]);
+    assert.deepEqual(result,[3,0,1,'j0015','已完成 2 / 3','true','8','清理 (1)',8,0,true,9,9,true,true,'未命名文件','片段一',9,true,'fixture1@example.invalid',true,'轻度 · 额度不足','fixture','清除标注',false,true]);
     assert.equal(calls.filter(([,p])=>p==='/sent').length,0);
     console.log('PASS status filters, scoped select-all, grouped recall, inactive double-click rename, manual quota on/off and no account switch');
     return;
@@ -970,7 +1001,7 @@ async function main() {
       select.value='${duration}';select.dispatchEvent(new Event('change'));
       return Array.from(document.querySelectorAll('#copiesMenu button'),b=>b.dataset.value);
     })()`);
-    assert.equal(await exec("document.querySelectorAll('.studio-head-actions #concurrencyInput').length"),1);
+    assert.equal(await exec("document.querySelectorAll('#preferencesDialog #concurrencyInput').length"),1);
     assert.equal(await exec("document.querySelectorAll('#composerPanel #copiesTrigger').length"),1);
     assert.equal(await exec("document.querySelectorAll('.studio-head select,#countSelect').length"),0);
     assert.deepEqual(await options(30),['1','2']);
@@ -979,13 +1010,14 @@ async function main() {
     assert.equal(await exec("document.querySelector('#copiesSelect').value"),'1');
     await exec("document.querySelector('#copiesMenu [data-value=\"2\"]').click()");
     const openOptions = async () => {
-      await exec("document.querySelector('#openSaveSettings').click()");
+      await exec("document.querySelector('#openPreferences').click();document.querySelector('#openSaveSettings').click()");
       await until(()=>exec("document.querySelector('#saveDialog').open"));
     };
     const confirm = async () => {
       await until(()=>exec("!document.querySelector('#applySaveSettings').disabled"));
       await exec("document.querySelector('#applySaveSettings').click()");
       await until(()=>exec("!document.querySelector('#saveDialog').open"));
+      await exec("document.querySelector('#closePreferences').click()");
     };
     await openOptions();
     await exec("document.querySelector('#chooseSavePath').click()");
@@ -1024,6 +1056,9 @@ async function main() {
     assert.equal(await exec("document.querySelector('#moreBtn').previousElementSibling.querySelector('select').id"),'copiesSelect');
     assert.equal(await exec("document.querySelector('#moreBtn').previousElementSibling.previousElementSibling.querySelector('select').id"),'durationSelect');
     assert.equal(await exec("document.querySelector('#moreBtn').nextElementSibling.id"),'atBtn');
+    // The editor debounces writes; do not rely on optional screenshot delays.
+    await until(()=>fs.existsSync(file('studio-draft.json')) &&
+      JSON.parse(fs.readFileSync(file('studio-draft.json'))).params.more?.language===more.language);
     assert.deepEqual(JSON.parse(fs.readFileSync(file('studio-draft.json'))).params.more,more);
     await exec("document.querySelector('#morePanel').hidePopover()");
     await exec(`(() => {
@@ -1181,7 +1216,7 @@ async function main() {
     console.log('ok - idle placeholder read-only refresh; one original submission; saved 1 verified video');
     return;
   }
-  if(['overtake','retryfast','transferring','retired','abortfetch'].includes(delivery)){
+  if(['quality','quality-swap','overtake','retryfast','transferring','retired','abortfetch'].includes(delivery)){
     const messages=new Set();
     if(delivery==='abortfetch'){
       await until(()=>calls.some(([,url])=>url==='/slow.mp4'));
@@ -1204,6 +1239,12 @@ async function main() {
     assert.equal(calls.filter(([,url])=>url==='/sent').length,1);
     assert.ok(!calls.some(([,url])=>url==='/wrong.mp4'));
     assert.equal(j.trace.filter(t=>t.stage==='saved').length,1);
+    if(qualityCase){
+      assert.equal(calls.filter(([,p])=>p==='/thumb.mp4').length,1);
+      assert.equal(calls.filter(([,p])=>p==='/full.mp4').length,1);
+      assert.deepEqual([j.outputs[0].width,j.outputs[0].height],[640,360]);
+      console.log('PASS 320x180 preview vs delayed 640x360: larger original preserved byte-for-byte');
+    }
     if(!process.env.MUSE_COMPARE_PREVIOUS){
       if(delivery==='overtake')assert.ok(seconds<10);
       if(delivery==='retryfast'){

@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: muse-media:; media-src 'self' muse-media: blob:; font-src 'self' data:; connect-src 'self' muse-media:; frame-src https:; child-src https:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: muse-media:; media-src 'self' muse-media: blob:; font-src 'self' data:; connect-src 'self' muse-media:; frame-src https:; child-src https:;">
   <title>Muse 切号台</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="workshop-media.css">
+  <link rel="stylesheet" href="rooms.css">
 </head>
 <body>
   <div class="app" id="app">
@@ -17,10 +19,9 @@
       </div>
 
       <div class="side-top">
-        <div class="view-tabs" id="viewTabs" role="tablist" aria-label="工作区">
-          <button type="button" class="view-tab active" data-view="accounts" role="tab" aria-selected="true">账号</button>
-          <button type="button" class="view-tab" data-view="studio" role="tab" aria-selected="false">视频工坊</button>
-          <button type="button" class="view-tab" data-view="library" id="libraryTab" role="tab" aria-selected="false" aria-controls="libraryView">资产库</button>
+        <div class="view-tabs" id="viewTabs" role="group" aria-label="工作区">
+          <button type="button" class="view-tab" data-view="studio" id="studioTab" aria-pressed="false" aria-controls="studioView"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4c0 6 2 8 8 8-6 0-8 2-8 8 0-6-2-8-8-8 6 0 8-2 8-8ZM5 3v5m-2.5-2.5h5"/></svg>创作工坊</button>
+          <button type="button" class="view-tab" data-view="library" id="libraryTab" aria-pressed="false" aria-controls="libraryView"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6q0-2 2-2h5l2 2h7q2 0 2 2v10q0 2-2 2H5q-2 0-2-2ZM3 10h18"/></svg>资产库</button>
         </div>
         <div class="side-actions">
           <button class="btn primary import-main" id="importBtn" type="button">
@@ -47,20 +48,6 @@
       </div>
 
       <div class="account-list" id="accountList" aria-live="polite"></div>
-
-      <div class="sidebar-footer">
-        <div class="setting-row">
-          <span class="setting-title">自动登录</span>
-          <label class="switch" title="自动登录">
-            <input id="autoLoginToggle" type="checkbox" checked>
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row builtin-row">
-          <span class="setting-title">内置验证器</span>
-          <span class="builtin-badge"><i></i>已启用</span>
-        </div>
-      </div>
     </aside>
 
     <main class="workspace">
@@ -81,6 +68,9 @@
         </div>
         <button class="agent-toggle no-drag" type="button" id="agentToggle" aria-haspopup="dialog" aria-controls="agentDialog" title="查看本地 Agent 连接">
           <i aria-hidden="true"></i><span>Agent 连接</span><b id="agentCount">0</b>
+        </button>
+        <button type="button" class="preferences-toggle no-drag" id="openPreferences" aria-haspopup="dialog" aria-controls="preferencesDialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>更多设置
         </button>
         <div class="window-controls no-drag">
           <button id="winMin" type="button" title="最小化" aria-label="最小化">
@@ -105,6 +95,8 @@
           </div>
         </div>
         <div class="current-actions">
+          <button type="button" class="btn ghost" hidden id="roomEndHere">在此页请求结束</button>
+          <button type="button" class="btn ghost" hidden id="backToRoom">返回对话</button>
           <span class="status-pill idle" id="currentPill"><i></i><span>待导入</span></span>
           <button class="btn ghost" id="reloginBtn" type="button" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>
@@ -114,7 +106,7 @@
       </section>
 
       <section class="hidden" id="libraryView" role="tabpanel" aria-labelledby="libraryTab"></section>
-      <section class="studio-view hidden" id="studioView" aria-label="视频工坊">
+      <section class="studio-view hidden" id="studioView" aria-label="创作工坊">
         <div class="studio-scroll" id="studioScroll">
           <div class="studio-inner">
             <header class="studio-head">
@@ -124,30 +116,12 @@
                     <path d="M4.5 7.2h15a1.6 1.6 0 0 1 1.6 1.6v9a1.6 1.6 0 0 1-1.6 1.6h-15a1.6 1.6 0 0 1-1.6-1.6v-9a1.6 1.6 0 0 1 1.6-1.6ZM6 4h12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
                     <path d="M10 10.7c0-.5.5-.8 1-.5l4.1 2.5a.7.7 0 0 1 0 1.2L11 16.4c-.5.3-1 0-1-.5Z" fill="currentColor"/>
                   </svg>
+                  <svg class="image-mark" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="8" cy="8" r="1.5"/><path d="M4 17l5-4 3 2 4-5 5 6"/></svg>
                 </span>
-                <h2>视频工坊</h2>
+                <h2 id="workshopTitle">创作工坊</h2>
                 <span class="pool-summary" id="poolSummary" role="status">加载中</span>
               </div>
               <div class="studio-head-actions">
-                <label class="auto-mode" title="开启后，回执或片源异常时只读查收一次。仅明确失败且可重试时，在原账号补提一次，可能消耗额度。">
-                  <span>自动模式</span>
-                  <span class="switch">
-                    <input id="autoModeToggle" type="checkbox" role="switch" aria-label="自动模式" aria-describedby="autoModeHelp">
-                    <span class="slider"></span>
-                  </span>
-                  <span id="autoModeHelp" hidden>在原账号自动重新取回一次。仅已确认失败且可重试时自动重提一次，可能消耗额度。关闭不影响正常出片保存。</span>
-                </label>
-                <div class="queue-limit" title="工坊与所有 CLI 共用的并发上限。输入数字后按回车或移开焦点保存">
-                  <label for="concurrencyInput">并发上限</label>
-                  <button type="button" id="limitDown" aria-label="降低并发上限">−</button>
-                  <input id="concurrencyInput" type="number" inputmode="numeric" min="1" max="4" step="1" value="1" autocomplete="off">
-                  <button type="button" id="limitUp" aria-label="提高并发上限">+</button>
-                </div>
-                <button class="btn ghost small monitor-link" id="openSaveSettings" type="button">
-                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7h9M12 10v7m-3-3 3 3 3-3"/></svg>
-                  <span>保存设置</span>
-                </button>
-
                 <button class="btn ghost small monitor-link" id="openMonitorBtn" type="button" disabled>
                   <i class="live-dot"></i>
                   <span>实时画面</span>
@@ -157,6 +131,10 @@
             </header>
 
             <div class="composer-panel" id="composerPanel">
+              <div id="roomCompose">
+                <div class="room-files" id="roomStartFiles"></div>
+                <textarea id="roomPrompt" aria-label="新对话" rows="3" maxlength="16000" placeholder="想和 Muse 聊些什么？"></textarea>
+              </div>
               <div class="composer-body" id="composerBody">
                 <div class="asset-head">
                   <div class="asset-tabs" id="assetTabs" role="tablist" aria-label="素材类型">
@@ -165,6 +143,7 @@
                     <button type="button" class="asset-tab" data-type="video" role="tab" aria-selected="false">视频 <i>0</i></button>
                     <button type="button" class="asset-tab" data-type="audio" role="tab" aria-selected="false">音频 <i>0</i></button>
                   </div>
+                  <span id="imageLimit" hidden>参考图 0/10</span>
                   <button type="button" class="link-btn" id="clearAssetsBtn">清空全部素材</button>
                 </div>
 
@@ -182,12 +161,29 @@
 
               <div class="param-row">
                 <div class="param-group">
+                  <div class="ui-select param-chip ui-select-mode">
+                    <button type="button" class="ui-select-trigger" id="modeTrigger" aria-label="创作模式" aria-haspopup="listbox" aria-expanded="false" aria-controls="modeMenu">
+                      <span data-ui-select-label></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                    </button>
+                    <select id="modeSelect" class="ui-select-native" hidden tabindex="-1" aria-hidden="true"><option value="video">视频模式</option><option value="image">图像模式</option><option value="agent">agent模式</option></select>
+                    <div class="ui-select-menu hidden" id="modeMenu" role="listbox" aria-label="创作模式"></div>
+                  </div>
+                  <div class="ui-select param-chip ui-select-room">
+                    <button type="button" class="ui-select-trigger" id="roomAccountTrigger" aria-label="对话账号" aria-haspopup="listbox" aria-expanded="false" aria-controls="roomAccountMenu">
+                      <span data-ui-select-label></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                    </button>
+                    <select id="roomAccountSelect" class="ui-select-native" hidden tabindex="-1" aria-hidden="true"><option value="">自动选择空闲账号</option></select>
+                    <div class="ui-select-menu hidden" id="roomAccountMenu" role="listbox" aria-label="对话账号"></div>
+                  </div>
+                  <button type="button" class="param-chip room-file-btn" id="roomAdd" title="选择文件，也可以拖入或粘贴" aria-label="添加文件"></button>
                   <div class="ui-select param-chip ui-select-ratio" title="画幅比例">
                     <button type="button" class="ui-select-trigger" id="ratioTrigger" aria-label="画幅比例" aria-haspopup="listbox" aria-expanded="false" aria-controls="ratioMenu">
                       <span data-ui-select-label>16:9</span>
                       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
                     </button>
                     <select id="ratioSelect" class="ui-select-native" hidden tabindex="-1" aria-hidden="true">
+                      <option value="smart">智能</option>
+                      <option value="reference">指定</option>
                       <option value="21:9">21:9</option>
                       <option value="16:9" selected>16:9</option>
                       <option value="4:3">4:3</option>
@@ -243,12 +239,11 @@
                   </div>
                   <button id="moreBtn" type="button" popovertarget="morePanel" class="param-chip more-btn" aria-haspopup="dialog" aria-controls="morePanel" aria-expanded="false">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
-                    <span>更多设置</span><b hidden id="moreCount"></b>
+                    <span>影音设置</span><b hidden id="moreCount"></b>
                   </button>
                   <button class="param-chip at-chip" id="atBtn" type="button" title="引用素材" aria-label="引用素材">@</button>
                 </div>
                 <div class="send-cluster">
-                  <span class="pool-hint" id="poolHint">号池加载中</span>
                   <button class="send-btn" id="submitVideoBtn" type="button" aria-label="开始生成" title="开始生成">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
                   </button>
@@ -256,6 +251,11 @@
               </div>
             </div>
 
+            <section id="roomSection" aria-label="对话历史">
+              <header><h3>对话历史</h3><span id="roomTotals"></span><button id="roomClear" type="button">清空已结束</button></header>
+              <div class="history-bar"><div class="history-tabs" id="roomFolders" aria-label="对话文件夹"></div></div>
+              <div id="roomList"></div>
+            </section>
             <div class="jobs-section" id="jobsSection">
               <div class="jobs-head">
                 <div class="jobs-heading">
@@ -271,11 +271,12 @@
                 </div>
               </div>
               <div class="history-bar">
-                <div id="historyTabs" class="history-tabs" role="group" aria-label="生成记录文件"></div>
+                <div id="historyTabs" class="history-tabs" role="group" aria-label="生成记录文件">
+                  <button type="button" id="historyNew" title="新建文件" aria-label="新建文件">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg>
+                  </button>
+                </div>
                 <div class="history-actions">
-                  <button type="button" id="historyNew">＋ 新建文件</button>
-                  <button type="button" id="historyRename">重命名</button>
-                  <button type="button" id="historyRemove" hidden>删除空文件</button>
                   <button type="button" id="historyMove" hidden>移至…</button>
                 </div>
               </div>
@@ -304,7 +305,7 @@
             </div>
           </div>
           <h2>一个窗口，切号与生成</h2>
-          <p>导入账号，切换账号，或加入视频号池。</p>
+          <p>导入账号，切换账号，或加入工坊号池。</p>
           <div class="format-chip">邮箱<span>----</span>密码<span>----</span>2FA 密钥</div>
           <div class="empty-actions">
             <button class="btn primary large" id="emptyImportBtn" type="button">
@@ -363,7 +364,7 @@
             <span class="worker-stage-sub" id="workerStageSub"></span>
             <span class="worker-hint" id="workerHint"></span>
           </div>
-          <button class="btn ghost small" id="closeMonitorBtn" type="button">返回视频工坊</button>
+          <button class="btn ghost small" id="closeMonitorBtn" type="button">返回创作工坊</button>
         </div>
         <div class="worker-grid" id="workerGrid"></div>
         <div class="worker-empty hidden" id="workerEmpty">
@@ -437,12 +438,19 @@
     <div class="video-modal">
       <div class="video-modal-head">
         <div class="video-modal-title" id="videoModalTitle">视频</div>
+        <nav id="resultNav" aria-label="同组其他成品" hidden>
+          <button id="resultPrev" type="button" aria-label="上一个成品" title="上一个成品（←）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+          <div id="resultStrip"></div>
+          <span id="resultCount" aria-live="polite"></span>
+          <button id="resultNext" type="button" aria-label="下一个成品" title="下一个成品（→）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+        </nav>
         <button class="icon-btn" id="videoModalClose" type="button" aria-label="关闭">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
         </button>
       </div>
       <div class="video-stage">
-        <video id="videoPlayer" controls playsinline preload="metadata"></video>
+        <img crossorigin="anonymous" id="imageResult" alt="生成图片" hidden>
+        <video id="videoPlayer" crossorigin="anonymous" controls playsinline preload="metadata"></video>
       </div>
       <div class="video-modal-actions">
         <span class="video-modal-meta" id="videoModalMeta"></span>
@@ -473,7 +481,7 @@
   <div class="modal-backdrop hidden" id="cleanJobsModal" role="dialog" aria-modal="true" aria-labelledby="cleanJobsTitle">
     <div class="modal confirm-modal">
       <h2 id="cleanJobsTitle">清理所选历史任务？</h2>
-      <p class="muted">会删除本机保存的对应视频和溯源记录；参考素材不受影响。</p>
+      <p class="muted">会删除本机保存的对应成品和溯源记录；参考素材不受影响。</p>
       <div class="modal-actions">
         <button class="btn ghost" id="cancelCleanJobsBtn" type="button">取消</button>
         <button class="btn danger" id="confirmCleanJobsBtn" type="button">清理</button>
@@ -508,7 +516,7 @@
 
   <section id="morePanel" popover="auto" role="dialog" aria-labelledby="moreTitle">
     <div class="extra-heading">
-      <strong id="moreTitle">更多设置</strong>
+      <strong id="moreTitle">影音设置</strong>
       <button type="button" id="moreReset">恢复默认</button>
     </div>
     <div id="moreList"></div>
@@ -531,15 +539,29 @@
 
   <dialog id="quotaDialog" class="modal save-dialog" aria-labelledby="quotaTitle">
     <div class="modal-head">
-      <h3 id="quotaTitle">视频额度</h3>
+      <h3 id="quotaTitle">账号标注</h3>
       <button type="button" class="save-close" id="quotaClose" aria-label="关闭">×</button>
     </div>
     <strong id="quotaAccount"></strong>
     <p id="quotaAutomatic"></p>
-    <p id="quotaHelp"></p>
+    <fieldset id="markFields">
+      <legend>异常标签 <small>可多选</small></legend>
+      <div id="markTags"></div>
+      <input id="markCustom" type="text" maxlength="12" aria-label="自定义标签" placeholder="自定义标签（选填，最多 12 字）" autocomplete="off">
+      <fieldset id="markLevels">
+        <legend>异常等级</legend>
+        <div class="mark-levels">
+          <label><input type="radio" name="markLevel" value="mild"><span>轻度<small>仅提醒</small></span></label>
+          <label><input type="radio" name="markLevel" value="moderate"><span>中度<small>降低优先级</small></span></label>
+          <label><input type="radio" name="markLevel" value="severe"><span>重度<small>暂停新任务</small></span></label>
+        </div>
+      </fieldset>
+    </fieldset>
+    <p id="quotaHelp" aria-live="polite"></p>
     <div class="modal-actions">
+      <button type="button" class="mini-btn" id="markClear">清除标注</button>
       <button type="button" class="mini-btn" id="quotaCancel">取消</button>
-      <button type="button" class="mini-btn" id="quotaConfirm">标记额度不足</button>
+      <button type="button" class="mini-btn" id="quotaConfirm">保存标注</button>
     </div>
   </dialog>
   <dialog id="historyDialog" class="modal save-dialog" aria-labelledby="historyTitle">
@@ -554,10 +576,61 @@
         <button class="mini-btn" id="historyConfirm" type="submit">确定</button></div>
     </form>
   </dialog>
+  <dialog id="preferencesDialog" class="modal preferences" aria-labelledby="preferencesTitle" closedby="any">
+    <div class="modal-head">
+      <h2 id="preferencesTitle">更多设置</h2>
+      <button type="button" class="icon-btn" aria-label="关闭更多设置" id="closePreferences" autofocus>×</button>
+    </div>
+    <div class="pref-scopes" role="group" aria-label="选择要设置的工坊">
+      <button type="button" data-kind="video" aria-pressed="true">视频模式</button>
+      <button type="button" data-kind="image" aria-pressed="false">图像模式</button>
+    </div>
+    <section class="pref-group" aria-label="工坊设置">
+      <label class="setting-row auto-mode">
+        <span class="setting-title">自动模式
+          <small id="autoModeHelp">异常时自动取回一次。仅在确认失败且可重试时补提一次，可能消耗额度。</small>
+        </span>
+        <span class="switch">
+          <input id="autoModeToggle" type="checkbox" role="switch" aria-label="自动模式" aria-describedby="autoModeHelp">
+          <span class="slider"></span>
+        </span>
+      </label>
+      <div class="setting-row">
+        <label class="setting-title" for="concurrencyInput">并发上限
+          <small>仅限此工坊，与对应的 CLI 任务共用。</small>
+        </label>
+        <div class="queue-limit" title="输入数字后按回车或移开焦点保存">
+          <button type="button" id="limitDown" aria-label="降低并发上限">−</button>
+          <input id="concurrencyInput" type="number" aria-label="并发上限" inputmode="numeric" min="1" max="4" step="1" value="1" autocomplete="off">
+          <button type="button" id="limitUp" aria-label="提高并发上限">+</button>
+        </div>
+      </div>
+      <button class="setting-row" id="openSaveSettings" type="button" aria-haspopup="dialog" aria-controls="saveDialog">
+        <span class="setting-title">保存设置</span>
+        <span>目录与命名<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></span>
+      </button>
+    </section>
+    <h3>账号通用</h3>
+    <section class="pref-group" aria-label="账号通用">
+        <div class="setting-row">
+          <label class="setting-title" for="autoLoginToggle">自动登录</label>
+          <label class="switch" title="自动登录">
+            <input id="autoLoginToggle" type="checkbox" role="switch" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row builtin-row">
+          <span class="setting-title">内置验证器</span>
+          <span class="builtin-badge"><i></i>已启用</span>
+        </div>
+    </section>
+    <div id="preferencesToasts" class="toast-stack" role="status"></div>
+  </dialog>
+
   <dialog id="saveDialog" aria-labelledby="saveTitle" class="modal save-dialog">
     <form id="saveForm">
       <div class="modal-head">
-        <div><h2 id="saveTitle">视频保存设置</h2><p>对之后提交的任务生效。工坊保留播放副本，清理记录不会删除导出文件。</p></div>
+        <div><h2 id="saveTitle">视频保存设置</h2><p>对之后提交的任务生效。工坊保留预览副本，清理记录不会删除导出文件。</p></div>
         <button class="save-close" type="button" aria-label="关闭" id="closeSaveSettings">×</button>
       </div>
       <div class="save-field">
@@ -578,7 +651,7 @@
           <div class="save-tags" id="folderTags"></div>
         </div>
         <div class="save-field">
-          <label for="videoTemplate">视频文件名 <small>自动保留扩展名</small></label>
+          <label for="videoTemplate">成品文件名 <small>自动保留扩展名</small></label>
           <input id="videoTemplate" type="text" maxlength="100" autocomplete="off" spellcheck="false">
           <div class="save-tags" id="videoTags"></div>
         </div>
@@ -645,6 +718,7 @@
       <span id="referencePosition"></span>
       <span id="referenceFeedback" role="status"></span>
       <div class="reference-tools">
+        <button type="button" hidden id="editReference" title="裁剪并保留原件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2V16Q6 18 8 18H22M2 6H16Q18 6 18 8V22"/></svg>裁剪</button>
         <button id="copyReference" type="button" aria-label="复制当前素材" title="将当前素材原文件复制到剪贴板">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2"/></svg>
           复制素材
@@ -682,7 +756,7 @@
       <h2 id="cliPromptTitle">CLI 激活提示词</h2>
       <button type="button" class="agent-close" autofocus aria-label="关闭提示词面板">×</button>
     </div>
-    <p>复制给能访问本机的 Agent。提示词包含本机 CLI 路径，只检查连接，不提交视频。</p>
+    <p>复制给能访问本机的 Agent。提示词包含本机 CLI 路径，只检查连接，不提交任务。</p>
     <textarea id="cliPromptText" aria-label="CLI 激活提示词正文" readonly spellcheck="false"></textarea>
     <div class="prompt-formats" role="group" aria-label="导出格式"><strong>导出格式</strong></div>
     <footer>
@@ -692,7 +766,63 @@
     </footer>
   </dialog>
   <script src="covers.js"></script>
+  <script src="workshop-media.js"></script>
+  <script src="live-order.js"></script>
   <script src="library.js"></script>
+  <input type="file" multiple hidden id="roomFileInput">
+  <dialog id="cachedDialog" aria-labelledby="cachedInfo">
+    <form method="dialog"><strong id="cachedInfo"></strong><button aria-label="关闭预览">×</button></form>
+    <img crossorigin="anonymous" id="cachedFrame" alt="本地预览">
+  </dialog>
+  <dialog id="roomDialog" aria-labelledby="roomTitle">
+    <input type="file" multiple hidden id="roomMoreInput">
+    <header class="room-bar">
+      <span class="room-avatar" aria-hidden="true">M</span>
+      <div class="room-heading"><h3 id="roomTitle"></h3><span id="roomOwner"></span></div>
+      <button id="roomHistoryTrace" type="button" class="room-trace" hidden>溯源</button>
+      <button id="roomNative" type="button" title="查看当前账号的完整 Muse 页面，保留对话占用">原界面 ↗</button>
+      <button id="roomEnd" class="room-end" type="button">结束对话</button>
+      <button id="roomClose" type="button" aria-label="收起对话" title="收起对话（Esc），不释放账号">×</button>
+    </header>
+    <div id="roomMessages" role="log" aria-label="对话消息" aria-relevant="additions text"></div>
+    <div class="room-notes"><span id="roomStatus" role="status"></span><button type="button" id="roomRecover" hidden>查找原回复</button><button type="button" id="roomRestore" hidden>恢复到输入框</button><button type="button" id="roomReconnect">重新连接</button></div>
+    <div class="room-files" id="roomMoreFiles"></div>
+    <form id="roomForm">
+      <button type="button" class="room-file-btn" id="roomMoreAdd" aria-label="添加文件" title="添加文件，支持多选、拖入或粘贴">＋</button>
+      <textarea id="roomFollowup" rows="2" maxlength="16000" placeholder="继续对话，Enter 换行" aria-label="继续对话"></textarea>
+      <button class="send-btn" id="roomSend" type="button" aria-label="发送消息"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
+    </form>
+  </dialog>
+  <dialog id="roomOrigin" aria-labelledby="roomOriginTitle">
+    <header class="room-bar">
+      <div class="room-heading"><h3 id="roomOriginTitle">原对话</h3><span id="roomOriginState" role="status"></span></div>
+      <button id="roomOriginAgain" type="button" class="room-trace">重新定位</button>
+      <button id="roomOriginClose" type="button" aria-label="关闭溯源">×</button>
+    </header>
+    <div id="roomOriginalPage"></div>
+  </dialog>
+  <dialog id="abandonDialog" aria-labelledby="abandonTitle">
+    <h3 id="abandonTitle">放弃取回？</h3>
+    <p>停止本地查收，记录移到「已放弃」。不取消 Muse 端任务，不删除已有文件。</p>
+    <div class="room-edit-buttons">
+      <button id="abandonCancel" type="button">保留任务</button>
+      <button id="abandonOK" type="button">放弃取回</button>
+    </div>
+  </dialog>
+  <dialog id="roomConfirm" aria-labelledby="roomConfirmTitle">
+    <h3 id="roomConfirmTitle">结束这次对话？</h3>
+    <p id="roomConfirmText"></p>
+    <div><button type="button" id="roomKeep">继续对话</button><button type="button" id="roomRelease">发送结束消息</button></div>
+  </dialog>
+  <dialog id="roomEdit" aria-labelledby="roomEditTitle">
+    <form id="roomEditForm">
+      <h3 id="roomEditTitle"></h3>
+      <input id="roomFolderName" maxlength="48" autocomplete="off" placeholder="文件夹名称" aria-label="文件夹名称">
+      <div id="roomEditNote"></div>
+      <div class="room-edit-buttons"><button id="roomEditCancel" type="button">取消</button><button id="roomEditOK" type="submit">确认</button></div>
+    </form>
+  </dialog>
+  <script src="rooms.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

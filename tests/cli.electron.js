@@ -131,6 +131,56 @@ if (poster) poster.onclick=()=>{
 document.querySelector('[data-hatch-composer-chrome] button').onclick=()=>{
  const p=document.createElement('p');p.dataset.messageAuthorRole='user';p.textContent=document.querySelector('textarea').value;document.body.append(p);
  fetch('/sent',{method:'POST',body:p.textContent});
+ if (${process.env.MUSE_TEST_IMAGES==='1'} && p.textContent.includes('仅生成一张独立静态图片')){
+   const marker=p.textContent.match(/【最高指令·(m-[a-z0-9]+)】/)[1];
+   const add=(tag,text,width)=>{
+     const row=document.createElement('div');row.dataset.messageAuthorRole=tag;row.textContent=text;
+     if(width){
+       const c=document.createElement('canvas');c.width=width;c.height=260;
+       const g=c.getContext('2d');g.fillStyle='#348088';g.fillRect(0,0,width,260);
+       const img=new Image();img.src=c.toDataURL('image/png');row.append(img);
+       const variant=${JSON.stringify(process.env.MUSE_TEST_IMAGE_VARIANT||'')};
+       if(variant){
+         const color=(size,fill)=>{
+           const canvas=document.createElement('canvas');canvas.width=canvas.height=size;
+           if(variant==='slow'){
+             canvas.width=size===498?498:2352;
+             canvas.height=size===498?213:1008;
+           }
+           const ctx=canvas.getContext('2d');ctx.fillStyle=fill;ctx.fillRect(0,0,canvas.width,canvas.height);
+           return canvas.toDataURL('image/png');
+         };
+         const full=width===640?color(1536,'#2647ce'):color(2048,'red');
+         img.src=color(498,'#2647ce');img.width=280;
+         if(variant==='viewer'||variant==='slow'){
+           img.style.cursor='zoom-in';
+           img.onclick=()=>{
+             const d=document.createElement('div');d.setAttribute('role','dialog');
+             d.style.cssText='position:fixed;inset:0;background:white;z-index:10';
+             const x=document.createElement('button');x.setAttribute('aria-label','关闭');x.textContent='X';x.onclick=()=>d.remove();
+             const big=new Image();big.width=440;big.src=img.src;
+             d.append(x,big);document.body.append(d);
+             if(variant==='slow'){
+               d.removeAttribute('role');
+               // A real Muse viewer also has a prompt and a file picker.
+               const upload=document.createElement('input');upload.type='file';upload.hidden=true;
+               d.append(document.createElement('textarea'),upload);
+               big.style.filter='blur(4px)';
+               setTimeout(()=>{const actual=new Image();actual.width=660;actual.src=full;d.append(actual);},5400);
+             }else setTimeout(()=>{big.src=full;},220);
+           };
+         }else if(variant==='srcset')img.srcset=img.src+' 1x, '+full+' 3x';
+         else img.dataset.originalUrl=full;
+       }
+     }
+     document.body.append(row);
+   };
+   add('assistant','【任务结果·'+marker+'】生成中｜已受理');
+   add('user','另一条手动请求',360);
+   add('assistant','【任务结果·m-unrelated】已完成｜其他任务',480);
+   setTimeout(()=>add('assistant','【任务结果·'+marker+'】已完成｜本次图片',640),850);
+   return;
+ }
  const video=()=>document.body.insertAdjacentHTML('beforeend','<div data-hatch-video-wrapper data-video-url="/good.mp4">video</div>');
  if (${process.env.MUSE_TEST_MIXED==='1'}) fetch('/card-ready').then(video); else video();
 }</script>`;
@@ -181,6 +231,122 @@ async function test(){
   // Assertions run only on the disposable offline Electron fixture.
   const view=code=>BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(code);
   const byId=id=>view("document.getElementById('"+id+"').textContent");
+  if(process.env.MUSE_TEST_IMAGES==='1'){
+    const variant=process.env.MUSE_TEST_IMAGE_VARIANT;
+    const image=['--kind','image'];
+    const limit=n=>view(`(()=>{const f=document.getElementById('concurrencyInput');f.value='${n}';f.dispatchEvent(new Event('change'));})()`);
+    const status=()=>run(['status',...image]);
+    const viaInput=obj=>run(['run','--stdin'],obj);
+    const ref=path.join(folder,'ref.png');
+    fs.writeFileSync(ref,require('electron').nativeImage.createFromBitmap(Buffer.alloc(160*160*4,255),{width:160,height:160}).toPNG());
+    await run(['draft','set','--prompt','原有视频','--yes']);
+    await run(['draft','set',...image,'--prompt','原有图片','--asset',ref,'--yes']);
+    const test=await run(['submit',...image,'--draft','--dry-run']);
+    assert.match(test.instruction,/原有图片/);
+    assert.match(test.instruction,/@图片1/);
+    assert.doesNotMatch(test.instruction,/时长：|背景音乐|人物语言|字幕：/);
+    assert.equal((await run(['draft','get'])).prompt,'原有视频');
+    const pref=selector=>view(`document.querySelector('${selector}').click()`);
+    await pref('#openPreferences');
+    await limit(1);
+    await pref('.pref-scopes [data-kind=image]');
+    assert.equal(await view("document.getElementById('concurrencyInput').value"),'2');
+    await pref('#closePreferences');
+    assert.equal((await status()).configuredConcurrency,2);
+    await run(['open','images']);
+    assert.equal(await byId('workshopTitle'),'创作工坊');
+    assert.equal(await byId('imageLimit'),'参考图 1/10');
+    assert.equal(await view("getComputedStyle(document.querySelector('.ui-select-duration')).display"),'none');
+    assert.equal(await view("document.querySelector('#promptEditor').textContent"),'原有图片');
+    await pref('#openPreferences');
+    await limit(1);
+    assert.equal((await status()).configuredConcurrency,1);
+    assert.equal((await run(['status'])).configuredConcurrency,1);
+    await view("document.getElementById('autoModeToggle').click()");
+    await delay(180);
+    assert.equal((await status()).autoMode,true);
+    assert.equal((await run(['status'])).autoMode,false);
+    await view("document.getElementById('autoModeToggle').click()");
+    await delay(180);
+    assert.equal((await status()).autoMode,false);
+    await pref('#closePreferences');
+    const ten={command:'submit',kind:'image',prompt:'山峰','dry-run':true,asset:Array(10).fill(ref)};
+    assert.equal((await viaInput(ten)).assets.length,10);
+    await run(['run','--stdin'],{...ten,asset:Array(11).fill(ref)},2);
+    await run(['submit',...image,'--prompt','测试','--asset',path.join(__dirname,'fixture.mp4'),'--dry-run'],undefined,2);
+    await run(['submit',...image,'--prompt','测试','--duration','4'],undefined,2);
+    const fake=path.join(folder,'fake.png');fs.writeFileSync(fake,sample);
+    await run(['submit',...image,'--prompt','测试','--asset',fake,'--dry-run'],undefined,2);
+    const h=await run(['history','create',...image,'--name','插画']);
+    assert.equal((await run(['history','files'])).files.length,1);
+    assert.equal((await run(['history','files',...image])).files.length,2);
+    console.log('PASS image draft isolation, 10 accepted, 11 and video rejected, separate limits and history');
+    const video=await run(['submit','--prompt','河流','--duration','4']);
+    const available=await status();
+    assert.deepEqual([available.freeSlots,available.workshops.video.freeSlots],[1,0]);
+    const img=await run(['submit',...image,'--prompt','静谧森林','--ratio','1:1']);
+    const busy=await status();
+    assert.deepEqual([busy.freeSlots,busy.workshops.video.freeSlots,busy.activeJobs.length],[0,0,1]);
+    const denied=await run(['submit',...image,'--prompt','重复任务'],undefined,4);
+    assert.equal(denied.error.code,'CONCURRENCY_LIMIT');
+    assert.equal((await run(['jobs','list',...image])).total,1);
+    assert.equal((await run(['jobs','list'])).total,1);
+    const result=await run(['jobs','result',img.id,'--directory',folder,'--preview','--timeout','32']);
+    const j=result.jobs[0],out=j.outputs[0];
+    assert.equal(j.kind,'image');
+    assert.equal(j.historyId,h.activeId);
+    assert.equal(j.groupSeq,1);
+    assert.equal(j.params.duration,undefined);
+    assert.ok(out.verified);
+    assert.equal(out.width,variant==='slow'?2352:variant?1536:640);
+    assert.equal(out.height,variant==='slow'?1008:variant?1536:260);
+    if(variant==='slow'){
+      const saved=JSON.parse(fs.readFileSync(path.join(dir,'jobs.json'))).jobs.find(j=>j.id===img.id);
+      const thumb=fs.readFileSync(path.join(dir,'generations',img.id,'preview.png'));
+      assert.deepEqual([thumb.readUInt32BE(16),thumb.readUInt32BE(20)],[498,213]);
+      assert.equal(saved.imagePreview.sha256,require('node:crypto').createHash('sha256').update(thumb).digest('hex'));
+      assert.equal(saved.outputs.length,1);
+      console.log('PASS cached preview 498x213 + 5.4s fixed overlay → only 2352x1008 counts as output');
+    }
+    else if(variant)console.log('PASS image',variant,'498x498 → 1536x1536; unrelated 2048x2048 ignored');
+    assert.equal(out.resultPath,out.previewPath);
+    assert.ok(fs.existsSync(out.resultPath));
+    assert.equal((await run(['library','save',img.id])).asset.type,'image');
+    const v=(await run(['jobs','result',video.id,'--timeout','30'])).jobs[0];
+    assert.equal(v.groupSeq,1);
+    assert.notEqual(v.accountId,j.accountId);
+    assert.ok(v.outputs[0].verified);
+    assert.equal(received.length,2);
+    await run(['jobs','play',img.id]);
+    await delay(200);
+    assert.equal(await view("document.getElementById('imageResult').naturalWidth"),out.width);
+    const sizes=await view(`(()=>{
+      const img=document.getElementById('imageResult'),stage=img.parentElement;
+      const sample=()=>[stage.clientHeight,img.offsetWidth,img.offsetHeight];
+      const rows=[sample()],rect=stage.getBoundingClientRect();
+      for(let i=0;i<4;i++){
+        stage.dispatchEvent(new WheelEvent('wheel',{deltaY:-100,clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2,bubbles:true,cancelable:true}));
+        rows.push(sample());
+      }
+      const badge=stage.querySelector('.wm-zoom');
+      if(badge.textContent!=='223%')throw Error('zoom percent: '+badge.textContent);
+      badge.click();
+      rows.push(sample());
+      return rows;
+    })()`);
+    assert.deepEqual(sizes[0],sizes.at(-1));
+    for(let i=1;i<=4;i++){
+      assert.ok(sizes[i][0]===sizes[0][0] && sizes[i][1]>sizes[i-1][1] && sizes[i][2]>sizes[i-1][2],JSON.stringify(sizes));
+    }
+    console.log('PASS image 100→122→149→182→223→100% [stage height, image width, image height]',JSON.stringify(sizes));
+    await view("document.getElementById('videoModalClose').click()");
+    await run(['open','studio']);
+    assert.equal(await byId('workshopTitle'),'创作工坊');
+    assert.equal(await view("document.querySelector('#promptEditor').textContent"),'原有视频');
+    assert.equal((await run(['draft','get',...image])).prompt,'原有图片');
+    console.log('PASS independent simultaneous workers, matching late image, preview, verified export and library save',checks,'CLI calls');
+    return;
+  }
   if(process.env.MUSE_TEST_SWITCH==='1') {
     await view(`(()=>{
       const list=document.getElementById('accountList');
@@ -202,7 +368,7 @@ async function test(){
       signedIn=i>0;
       const expected=signedIn?'已登录':'待登录';
       const loading=await view(`(()=>{
-        document.querySelector('#viewTabs [data-view=accounts]').click();
+        document.querySelector('#accountList .account-card[data-id=fixture0]').click();
         return [...document.querySelectorAll('.account-card')].map(c=>[c.dataset.id,c.dataset.priority,c.querySelector('.acc-status').textContent]);
       })()`);
       assert.deepEqual(loading.map(r=>r.slice(0,2)),[['fixture0','0'],['fixture1','0']]);
@@ -524,7 +690,7 @@ async function test(){
     await choose('#libraryTab');
     await ready("document.querySelectorAll('#libraryView .lib-file').length===2");
     assert.ok(await view(`(()=>{const m=document.getElementById('libraryView'), t=document.getElementById('libraryTab');
-      return !document.querySelector('dialog[open]') && t.getAttribute('aria-selected')==='true' &&
+      return !document.querySelector('dialog[open]') && t.getAttribute('aria-pressed')==='true' &&
         m.getBoundingClientRect().left>document.querySelector('.sidebar').getBoundingClientRect().right &&
         m.getBoundingClientRect().height>innerHeight*.7;})()`));
     await choose('#libraryView .lib-file');
@@ -585,7 +751,8 @@ async function test(){
         dataTransfer.setDragImage=(el,x,y)=>{grip=[el.naturalWidth,el.naturalHeight,x,y].join(',');};
         fire(src,'dragstart');fire(dest,'dragover');
         if(grip!=='34,26,17,13')throw Error('pool drag image '+grip);
-        const key=dest.dataset.insert,gradient=getComputedStyle(dest,'::after').backgroundImage.includes('linear-gradient');
+        const key=right?'right':'left',gradient=src.classList.contains('reorder-peer')&&
+          parseFloat(src.style.getPropertyValue('--shift-x'))!==0&&ids()[a]===src.dataset.assetId;
         fire(dest,'drop');fire(src,'dragend');
         return [key,gradient,ids()];
       };

@@ -55,13 +55,14 @@ async function main() {
     appCopyright: 'Copyright © 2026 Muse Switcher',
     win32metadata: {
       CompanyName: 'Muse Switcher',
-      FileDescription: 'Muse 切号台 · 视频工坊',
+      FileDescription: 'Muse 切号台 · 创作工坊',
       ProductName: 'Muse 切号台',
       OriginalFilename: 'MuseSwitcher.exe',
       InternalName: 'MuseSwitcher',
       'requested-execution-level': 'asInvoker',
     },
     ignore: [
+      /^\/-/,
       /^\/dist($|\/)/,
       /^\/docs($|\/)/,
       /^\/tests($|\/)/,
@@ -86,6 +87,12 @@ async function main() {
     fs.copyFileSync(path.join(ROOT, file), path.join(outputDir, file));
   }
   fs.copyFileSync(path.join(ROOT, 'src', 'assets', 'icon.ico'), path.join(outputDir, 'MuseSwitcher.ico'));
+  const tools=path.join(outputDir,'resources','tools');
+  const cutter=require('../src/lib/edit-media');
+  const ffmpegExe=cutter.compiler();
+  await cutter.verifyTool(ffmpegExe);
+  fs.mkdirSync(tools,{recursive:true});
+  fs.copyFileSync(ffmpegExe,path.join(tools,'ffmpeg.exe'));
   require('./build-cli')(outputDir);
   console.log('Packaged:', outputDir);
   if (process.argv.includes('--dir')) return;

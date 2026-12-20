@@ -376,3 +376,27 @@ test('jobs result never loops, retries or controls the desktop on missing media 
     assert.equal(n,1);
   }
 });
+
+test('image jobs persist isolated history, grouping and original video defaults',async t=>{
+  const {jobs,router}=sandbox(t);
+  const ask=(args,o)=>router(packet(args,o));
+  const imageFile=jobs.changeHistory({kind:'image',action:'create',name:'插画'}).history.activeId;
+  const i=await ask(['submit'],{prompt:'花',kind:'image',count:2});
+  const v=await ask(['submit'],{prompt:'河流'});
+  assert.notEqual(i.id,v.id);
+  assert.throws(()=>jobs.changeHistory({action:'move',ids:[i.id],collection:'default'}));
+  assert.throws(()=>jobs.createBatch({params:{kind:'image'},assets:Array(11).fill({type:'image'})},[{marker:'m-c'}]));
+  assert.throws(()=>jobs.createBatch({params:{kind:'image'},assets:[{type:'audio'}]},[{marker:'m-c'}]));
+  jobs.init();
+  assert.equal(jobs.data.history.activeId,'default');
+  assert.equal(jobs.data.imageHistory.activeId,imageFile);
+  assert.equal(jobs.get(i.id).historyId,imageFile);
+  assert.equal(jobs.get(i.id).params.duration,undefined);
+  assert.equal(jobs.get(v.id).params.duration,30);
+  assert.equal(jobs.get(i.id).groupSeq,1);
+  assert.equal(jobs.get(v.id).groupSeq,1);
+  assert.equal(jobs.data.nextImageGroupSeq,2);
+  assert.equal(jobs.data.nextGroupSeq,2);
+  assert.equal((await ask(['jobs','list','--kind','image'])).total,2);
+  assert.equal((await ask(['jobs','list'])).total,1);
+});

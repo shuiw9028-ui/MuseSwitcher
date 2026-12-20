@@ -1,0 +1,195 @@
+/* Creation workspace */
+#viewTabs {grid-template-columns:repeat(2,minmax(0,1fr))}
+#viewTabs > button {height:39px;flex-direction:row;gap:7px;font-size:13px}
+#studioView .ui-select-mode {color:#594bc7;background:#f0eeff;border-color:#e3deff}
+#modeTrigger {min-width:107px;color:inherit}
+#modeMenu .ui-select-option {font-size:13px}
+.image-workshop #studioView .ui-select-mode {background:#e6f7f2;border-color:#cef0e7;color:#1a7466}
+.agent-workshop .studio-mark {background:#e7efff;color:#4460ba;box-shadow:none}
+.agent-workshop .studio-mark svg {display:none}
+.agent-workshop .studio-mark:after {content:'M';font-size:18px;font-weight:650}
+#roomSection,#roomCompose,.param-group .ui-select-room,.agent-workshop #jobsSection,.agent-workshop #composerBody,
+.agent-workshop .param-group > :not(.ui-select-mode,.ui-select-room,#roomAdd),.agent-workshop #imageLimit {display:none!important}
+.agent-workshop #roomSection,.agent-workshop #roomCompose {display:block!important}
+.agent-workshop .param-group .ui-select-room {display:flex!important;max-width:min(290px,38vw)}
+#roomAccountTrigger {width:100%;min-width:166px}
+#roomAccountMenu {min-width:230px}
+#roomPrompt,#roomFollowup {font:inherit;color:inherit;line-height:1.7;resize:none;outline:none;border:0;background:none;width:100%;padding:0;min-width:0}
+#roomPrompt {font-size:16px;min-height:106px}
+#roomPrompt::placeholder,#roomFollowup::placeholder {color:#9197ad}
+#roomCompose {padding:5px 4px 18px}
+.room-tip,#roomTotals,.room-last,.room-email,.room-detail time,#roomOwner,.room-notes {font-size:12.5px;color:#727995}
+#roomSection {margin:24px 0 36px}
+#roomSection header,.room-bar,.room-group,.room-detail,.room-notes,#roomForm,#roomConfirm div {display:flex;align-items:center;gap:12px}
+#roomSection header {margin:0 2px 14px}
+#roomSection h3,#roomDialog h3,#roomConfirm h3 {margin:0;font-size:16px;color:#28304d;line-height:1.45}
+#roomTotals {padding:4px 9px;border-radius:9px;background:#efeffb;color:#6056bd}
+#roomList {display:grid;gap:15px}
+.room-empty {padding:40px 10px;text-align:center;border:1px dashed #dfe1ee;border-radius:16px;color:#777e94}
+.room-group {padding:14px 18px;border-radius:18px;background:#fff;border:1px solid #e5e8f3;box-shadow:0 3px 10px #36307206;min-width:0;transition:transform .22s, border-color .22s}
+.room-group:hover {transform:translateY(-2px);border-color:#c3befa}
+.room-live {border-color:#b4abfa;background:linear-gradient(105deg,#f8f8ff,#fff 55%);box-shadow:0 0 0 2px #b5a6ff33,0 4px 15px #6250e518}
+@media(prefers-reduced-motion:no-preference){
+  .room-live {animation:room-glow 3.4s ease-in-out infinite alternate}
+  #roomDialog[open],#roomConfirm[open] {animation:room-in .28s cubic-bezier(.18,.8,.32,1)}
+  #roomDialog[open]::backdrop {animation:room-veil .24s ease-out}
+  .room-bubble {animation:room-in .2s ease-out}
+}
+@keyframes room-veil {from {opacity:0}}
+@keyframes room-in {from {opacity:0;transform:translateY(12px) scale(.985)}}
+@keyframes room-glow {to {border-color:#9588fa;box-shadow:0 0 0 3px #ad9eff40,0 4px 24px #6250e52b}}
+.room-open {display:grid;min-width:0;text-align:left;flex:1;gap:7px;color:#363953;padding:0;background:none;border:0}
+.room-detail {flex-wrap:wrap;gap:6px 11px}
+.room-detail time {margin-left:auto}
+.room-email,.room-snippet,.room-last,#roomOwner {display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;min-width:0}
+.room-snippet {font-size:14.5px;color:#303652}
+.room-badge {border-radius:8px;padding:3px 8px;background:#f2f3f7;color:#71778a;font-size:12px}
+.room-live .room-badge {color:#5949ce;background:#e8e5ff}
+.room-live .room-badge:before {content:'';display:inline-block;width:6px;height:6px;background:#8976ef;border-radius:50%;margin:0 5px 2px 0}
+.account-card.in-room .acc-status {color:#6551c8;font-weight:600}
+.account-card.in-room .avatar {box-shadow:0 0 0 3px #e8e3fc}
+/* Keep the same laid-out page behind the opaque workshop so lazy controls
+   can mount. Reveal it in place; moving a webview in the DOM reloads it. */
+.room-host {display:flex;position:fixed;left:0;top:0;width:min(1150px,100vw);height:min(830px,100vh);pointer-events:none;z-index:-1}
+#roomDialog,#roomConfirm {position:fixed;inset:0;margin:auto;background:white;padding:0;border:1px solid #e6e7f2;border-radius:24px;color:#303652;box-shadow:0 24px 90px #15183840}
+#roomDialog::backdrop,#roomConfirm::backdrop {background:#19193240;backdrop-filter:blur(9px)}
+#roomDialog[open] {width:min(760px,92vw);height:min(780px,86vh);display:flex;flex-direction:column;overflow:hidden}
+.room-bar {padding:18px 22px;border-bottom:1px solid #ececf6}
+.room-heading {min-width:0;flex:1}
+#roomOwner {margin-top:2px}
+.room-avatar {display:grid;place-items:center;border-radius:14px;width:42px;height:42px;color:white;font-size:20px;font-weight:650;background:linear-gradient(130deg,#8f8bfa,#5848cd)}
+.room-end,#roomClose,#roomConfirm button,#roomReconnect {padding:8px 12px;background:#f5f5fa;border-radius:10px;color:#596078;font-size:13px;border:0;white-space:nowrap;transition:background .2s}
+.room-end:hover,#roomRelease:hover {color:#c6475b;background:#fff1f2}
+#roomClose {font-size:21px;width:33px;height:33px;padding:0}
+#roomClose:hover,#roomKeep:hover {background:#e9eaf5}
+#roomMessages {flex:1;min-height:0;overflow:auto;padding:24px;overscroll-behavior:contain;user-select:text;scrollbar-gutter:stable}
+.room-bubble {max-width:82%;width:fit-content;padding:11px 16px;margin-bottom:14px;font-size:15px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:18px;user-select:text}
+.room-mine {margin-left:auto;color:white;background:#6659d9;border-bottom-right-radius:5px}
+.room-theirs {background:#f3f5fa;border-bottom-left-radius:5px}
+.room-notes {padding:12px 24px;justify-content:space-between}
+#roomReconnect {color:#5c4eba;background:#f0eefe;padding:5px 9px}
+#roomForm {padding:13px 14px 13px 18px;margin:0 20px 19px;border:1px solid #e2e4f0;border-radius:17px;background:#fcfcff;transition:border-color .22s,box-shadow .22s}
+#roomForm:focus-within {border-color:#b7aff9;box-shadow:0 0 0 3px #eeeaff}
+#roomForm[hidden],.room-end[hidden],#roomReconnect[hidden] {display:none}
+#roomForm .send-btn {flex:none}
+#roomConfirm {width:min(410px,85vw);padding:22px}
+#roomConfirm p {font-size:14px;line-height:1.75;overflow-wrap:anywhere}
+#roomConfirm div {justify-content:flex-end}
+#roomConfirm #roomRelease {background:#fff0f2;color:#b84256}
+.reorder-active > .reorder-peer {transition:translate .2s cubic-bezier(.18,.8,.25,1)!important;translate:var(--shift-x,0) var(--shift-y,0);will-change:translate}
+.reorder-active > .reorder-origin {opacity:.36!important;box-shadow:inset 0 0 0 2px #a698fd!important;background:#f0edff}
+@media(prefers-reduced-motion:reduce){.reorder-active > .reorder-peer {transition:none!important}}
+
+.room-bubble :is(img,video,audio) {display:block;max-width:100%;max-height:40vh;margin:6px auto;border-radius:12px}
+.room-media-error,.room-unsent {display:block;color:#b34857;font-size:12px}
+.room-unsent {margin:-10px 0 10px auto;padding:0 5px}
+#roomAccountMenu .ui-select-option-label {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#roomSection, #roomList, .room-group {min-width:0}
+#roomList {grid-template-columns:minmax(0,1fr)}
+
+#roomAdd,.room-jump,.in-room .acc-limit,.in-room .acc-quota,#backToRoom[hidden],#reloginBtn[hidden],#roomNative[hidden],#roomRestore[hidden]{display:none!important}
+.agent-workshop #roomAdd,.account-card.in-room .room-jump{display:inline-flex!important}
+.room-host.room-native{position:fixed;display:flex;z-index:2;pointer-events:auto;border-radius:15px;overflow:hidden;background:white}
+body:not(.view-accounts) .room-host.room-native,body:has(#workerStage.open) .room-host.room-native{visibility:hidden;pointer-events:none}
+.room-jump,#backToRoom,#roomNative,#roomMoreAdd,#roomRestore{background:#f0efff;color:#5751c6;white-space:nowrap;border-radius:10px;border:1px solid #e6e3ff;padding:8px 11px;font-size:13px}
+.room-jump{padding:3px 8px;font-size:12px;margin-left:auto;border-radius:7px}
+.room-jump:hover,#backToRoom:hover,#roomNative:hover,#roomMoreAdd:hover,#roomRestore:hover{background:#e6e3ff}
+#roomMoreAdd{font-size:20px;line-height:1;padding:7px}
+.room-files{display:flex;align-items:center;flex-wrap:wrap;gap:6px;max-height:110px;overflow:auto;padding:5px 0 9px}
+#roomMoreFiles{margin:0 20px}
+.room-files:empty{display:none}
+.room-file{display:inline-flex;align-items:center;gap:9px;background:#f7f7fd;color:#505676;font-size:12px;line-height:1.6;border:1px solid #e6e6f3;border-radius:10px;padding:5px 10px;max-width:min(280px,100%)}
+.room-file span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.room-file b{font-size:15px;color:#6963bf}
+.room-file:hover{background:#fff1f3}
+#roomStatus{min-width:0;overflow-wrap:anywhere}
+#cachedDialog{padding:14px;border:none;border-radius:18px;max-width:88vw;max-height:85vh;margin:auto;color:#414561}
+#cachedDialog::backdrop{background:#17204355;backdrop-filter:blur(9px)}
+#cachedDialog form{display:flex;align-items:center;justify-content:space-between;gap:24px;margin:0 0 12px}
+#cachedDialog button{font-size:20px;border-radius:8px;background:#f5f5fc;padding:2px 9px}
+#cachedFrame{display:block;max-width:82vw;max-height:70vh;margin:auto;border-radius:12px}
+.batch-placeholder .cached-preview{width:100%;height:100%;overflow:hidden}
+
+#roomSection header{gap:10px;margin-block:10px 14px}
+#roomClear,#roomRecover{font-size:13px;line-height:1.5;font-weight:550;background:#f1efff;color:#6054c9;border:none;border-radius:10px;padding:7px 12px;cursor:pointer;flex:none}
+#roomClear{margin-left:auto;background:#fff2f3;color:#ad4f61}
+#roomClear:disabled{color:#9ea2b6;background:#f3f4f8;cursor:default}
+#roomRecover[hidden],#roomEdit [hidden]{display:none!important}
+.room-folder{display:flex;align-items:center;gap:7px}
+.history-bar .room-folder[aria-pressed=true]{background:#edecff;color:#5146c9}
+.room-folder[aria-pressed=true] .history-count{background:white}
+#roomNew{width:32px;height:32px;display:grid;place-items:center;padding:0;background:#f9f8ff;color:#6559cb;border:1px dashed #cbc8ee;font-size:18px}
+#roomNew:hover{background:#edebff}
+#roomEdit{margin:auto;padding:24px;width:min(390px,85vw);border:1px solid #eceaf8;border-radius:20px;background:#fff;box-shadow:0 20px 74px #15223830;color:#353c54}
+#roomEdit::backdrop{background:#14183644;backdrop-filter:blur(9px)}
+#roomEdit h3{margin:0 0 16px;font-size:17px}
+#roomFolderName{border:1px solid #daddef;border-radius:11px;width:100%;padding:10px 12px;font:inherit;outline-color:#8d84e9}
+#roomEditNote{font-size:14px;line-height:1.7;overflow-wrap:anywhere;margin:8px 0}
+.room-edit-buttons{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+.room-edit-buttons button{padding:9px 17px;border:0;border-radius:10px;background:#f5f5fb;color:#515970}
+#roomEditOK{background:#6559dc;color:#fff}
+#roomEditOK.danger{background:#fff1f2;color:#bd475e}
+.agent-workshop #composerPanel{padding:20px 22px 16px}
+.agent-workshop #roomCompose{padding:0 3px 10px}
+.agent-workshop #roomPrompt{min-height:82px;max-height:28vh;field-sizing:content;padding:0 2px}
+.agent-workshop #roomAdd,#roomMoreAdd{width:39px;height:39px;display:inline-flex;justify-content:center;align-items:center;min-width:39px;flex:none;border:1px solid #e2e5f4;background:#f6f7fc;color:#6559d1;border-radius:12px;padding:0}
+.agent-workshop #roomAdd:hover,#roomMoreAdd:hover{background:#ebe9ff}
+.agent-workshop #roomAdd svg,#roomMoreAdd svg{width:21px;height:21px;color:inherit;stroke:currentColor;position:static;transform:none}
+.agent-workshop .param-row{align-items:center;gap:12px}
+.agent-workshop .param-group{gap:9px;align-items:center}
+.agent-workshop #roomAccountTrigger{max-width:256px}
+.room-files{gap:10px;padding:7px 0 4px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+.room-file{position:relative;min-width:78px;max-width:78px;display:grid;justify-items:center;gap:5px;border:none;padding:4px 2px;background:none}
+.room-file .room-file-icon{width:55px;height:55px;display:grid;place-items:center;border-radius:14px;background:#f1edff;color:#6a56ca;overflow:hidden;font-weight:650;font-size:12px}
+.room-file-icon img{width:100%;height:100%;object-fit:cover}
+.room-file .room-file-icon[data-kind=audio]{background:#ffefe5;color:#a75d36}
+.room-file .room-file-icon[data-kind=video]{background:#e5edff;color:#4261ac}
+.room-file .room-filename{max-width:74px;white-space:nowrap;font-size:11.5px}
+.room-file b{position:absolute;right:4px;top:1px;display:grid;place-items:center;border:1px solid #eaebf4;border-radius:50%;font-size:13px;width:18px;height:18px;color:#6a7390;background:#fff}
+.room-file:hover{background:#f5f6ff}
+.room-file:hover b{background:#fff2f2;color:#c25465}
+.room-theirs strong{font-weight:700;color:#252c48}
+
+.room-sent-files{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end}
+.room-sent-file{display:grid;justify-items:center;gap:3px;max-width:88px;font-size:11.5px}
+.room-sent-file b{display:grid;place-items:center;width:48px;height:48px;border-radius:12px;background:#f4f3ff;color:#5d50bf}
+.room-sent-file span{max-width:88px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+
+.agent-workshop #roomStartFiles:not(:empty){padding:0 0 12px;margin:0 0 13px;border-bottom:1px solid #edeef6;min-height:90px}
+.room-group.awaiting-end .room-badge{background:#fff4df;color:#986221}
+.room-end:disabled{opacity:.68;cursor:default}
+#roomMoreFiles[hidden]{display:none!important}
+.room-ack {font-size:12px;color:#757b94;text-align:center;margin:10px auto;background:#f5f6fb;padding:4px 12px}
+
+.room-trace,#roomOriginClose{background:#eeeffb;color:#545685;font-size:13px;white-space:nowrap;border-radius:10px;padding:8px 13px;border:none}
+.room-trace:hover,#roomOriginClose:hover{background:#e5e4fd;color:#5347bd}
+.room-trace[hidden]{display:none!important}
+.room-trace:disabled{opacity:.55}
+#roomOrigin{width:min(1200px,93vw);height:min(900px,89vh);border:1px solid #e8e8f3;padding:0;border-radius:20px;background:white;box-shadow:0 24px 90px #15183840;margin:auto;overflow:hidden}
+#roomOrigin[open]{display:flex;flex-direction:column}
+#roomOrigin::backdrop{background:#171b304a;backdrop-filter:blur(8px)}
+#roomOriginClose{font-size:20px;padding:3px 10px}
+#roomOriginalPage{flex:1;min-height:0}
+#roomOriginalPage webview{display:flex;width:100%;height:100%;position:relative;inset:auto}
+
+.room-received{display:flex;flex-direction:column;align-items:flex-start;gap:5px;max-width:100%;white-space:normal}
+.room-bubble .room-received video{width:min(460px,50vw);background:#171828}
+.room-bubble .room-received :is(img,video,audio){margin:4px 0}
+.room-bubble .room-received [hidden]{display:none}
+.room-file-save{border:none;background:#e7e9fc;color:#5143b7;font-size:12px;font-weight:600;border-radius:9px;padding:7px 11px}
+.room-file-save::before{content:attr(data-label)}
+.room-file-save:hover{background:#dedffd}
+.room-notes span{min-width:0;flex:1}
+.room-notes button{white-space:nowrap}
+
+#roomEndHere[hidden]{display:none!important}
+#roomEndHere{color:#91590c;background:#fff4df;border:1px solid #f2e1bf;white-space:nowrap}
+#roomEndHere:hover{background:#ffecca}
+
+/* Only the editor clips during a height morph. Menus remain interactive. */
+#composerPanel.mode-resize {box-sizing:border-box}
+#composerPanel.mode-resize :is(#roomCompose,#composerBody) {min-height:0;overflow:clip;flex:1 1 auto}
+#composerPanel.mode-resize .param-row {flex:none}
+@media (prefers-reduced-motion:no-preference) {
+  #studioView .ui-select-mode,.studio-mark {transition:background-color .23s ease,border-color .23s ease,color .18s ease}
+}

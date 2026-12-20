@@ -1,4 +1,28 @@
-# MuseSwitcher 1.2.13 · 本地 Agent 接口
+# MuseSwitcher 1.4.6 · 本地 Agent 接口
+
+`accounts list` 的 `roomSync` 为当前 Agent 任务组状态；没有进行中的对话时为 `null`。它只包含组序号 `group`、最近一轮已保存回复数 `replies` 和阶段 `phase`。`missing` 表示本页未找到原消息或结束请求，并不代表已结束；`no-request` 表示看到原消息但未见结束请求；`receipt` 表示已经定位结束请求，仍在核对回执。该查询不会发送消息或释放账号。
+
+桌面对话在收到本次结束回执并保存前仍独占账号。桌面「放弃取回」记为 status=canceled、stage=abandoned，不再自动取回，也不可直接重试。图像任务的本地预览不计入 outputs，取回原图前不应当作已完成。
+
+桌面 agent模式是独立的 Muse 会话，不等同于本地 CLI 连接。`accounts list` 中 `inConversation: true` 表示正在占用；图像及视频提交均排除这些账号。
+
+### 图片工坊
+
+省略 `--kind` 时仍然操作视频工坊。用 `--kind image` 操作图片工坊，支持 `status`、`settings get`、`submit`、`draft`、`history`、`jobs list`、`save`。`open images` 显示图片工坊。两个工坊的任务 ID 全局唯一，按 ID 操作（`jobs show/result/trace/recall/retry/retrieve/export/play`、`library save` 等）无需再次传类型。
+
+```powershell
+$m = ".\muse.exe"
+& $m status --kind image
+& $m submit --kind image --prompt "雨后的山林，薄雾" --ratio 1:1 --dry-run
+# 确认 canQueue=true 后才正式提交。每个新请求使用不同的 request-id。
+$job = & $m submit --kind image --prompt "雨后的山林，薄雾" --ratio 1:1 --request-id ([guid]::NewGuid().ToString()) | ConvertFrom-Json
+if ($job.ok) { & $m jobs result $job.data.id --group --timeout 1800 }
+& $m jobs list --kind image
+```
+
+- 支持纯文字，或使用 `--asset .\ref.png`、`--asset-id ID`，合计最多 10 张图片。不要传视频、音频、时长、字幕、BGM 或人物语言。默认画幅 1:1；智能画幅用 `--ratio smart`，指定参考图画幅可在工坊设置后用 `--draft`。
+- 每条任务返回一张 PNG；`--count 1..4` 指本次生成数量，不是参考图上限。`jobs result` 校验原图；指定 `--directory DIR --preview` 时图片的 previewPath 与 resultPath 相同。
+- 并发位和自动模式按工坊隔离；`status.workshops.image` 与 `status.workshops.video` 给出两边的在途任务和剩余名额。空闲账号仍是共同资源，不能在同一账号上同时执行两个任务。超限时返回 `CONCURRENCY_LIMIT`，不拆单、不排队。
 
 ### 手动标记视频额度
 
@@ -87,7 +111,7 @@ Agent 只使用 `muse.exe` 的 JSON 和返回文件。不要使用 Computer Use�
 .\muse.exe jobs result j0032 --directory . --preview --timeout 1800
 ```
 
-- `settings get` 返回 `autoMode`（默认 `false`）。开关在视频工坊右上角，由用户控制；它也适用于 CLI 的生成任务。开启后，仅明确失败且符合临时故障条件的原任务可由客户端补提一次，可能消耗额度。Agent 不应重复提交。关闭时需手动查收可显式调用 `jobs retrieve ID`。
+- `settings get` 返回 `autoMode`（默认 `false`）。开关在客户端右上角「更多设置」的对应工坊中，由用户控制；它也适用于 CLI 的生成任务。开启后，仅明确失败且符合临时故障条件的原任务可由客户端补提一次，可能消耗额度。Agent 不应重复提交。关闭时需手动查收可显式调用 `jobs retrieve ID`。
 - `jobs result` 会等待原任务，默认不触发重新取回。仅桌面端开启自动模式后，才对待取回任务在原账号只读复查一次。可加 `--group` 处理同组任务。已保存则直接校验，不打开播放器。未成功时读取 `data.jobs`、`error.code`、`jobs trace ID`，不要改用桌面操作。
 - `data.jobs[].outputs[]` 包含 `resultPath`、`verified`、`sha256`、`width`、`height`、`duration`（实测秒数）。校验比对保存时记录的大小和 SHA-256；内容变更报 `INTEGRITY_ERROR`。历史视频无原始摘要时 `verified:false`，不能宣称已验证。文件校验不能判断画面语义。
 - 可选 `--directory DIR` 导出到指定目录，`--preview` 需与之同用，直接从原片中点解码 JPEG，路径为 `previewPath`。已存在相同内容时复用，不同内容报 `ALREADY_EXISTS`，不覆盖。预览失败仍保留视频，检查返回的 `data.jobs[].outputs`。
@@ -168,15 +192,15 @@ def muse(exe, request):
 | 保存设置 | `save get`、`save preview --folder "项目_{组号}" --name "镜头_{序号}"`、`save set --directory D:\输出 --mode group --folder "项目_{组号}" --name "镜头_{序号}"`、`save set --mode flat`、`save set --reset` |
 
 - 默认 16:9、30 秒、单条；字幕及 BGM 关，人物语言自动。`--duration` 4–30 秒，`--ratio` 可取 21:9、16:9、4:3、1:1、3:4、9:16。`--subtitles on/off`、`--bgm on/off`，`--language 自动`、`--language 日语` 或 `--language off`。`--prompt-file` 保留 UTF-8 文本换行；上限 16000 字符。
-- 工坊和所有本地 Agent 共用并发名额。上限仅能在视频工坊右上角修改；CLI 和 JSON 写入均返回 `READ_ONLY_SETTING`（退出码 2）。设置改变不取消在途任务。
+- 图片和视频各有独立的并发名额，同工坊内的桌面和 CLI 请求共用。上限仅能在客户端右上角「更多设置」的对应工坊中修改；CLI 和 JSON 写入均返回 `READ_ONLY_SETTING`（退出码 2）。设置改变不取消在途任务。
 - 若 `--count` 超出剩余名额，CLI 整组拒绝，`exit=4`，不会创建任务、排队或拆单。重试及重新取回各需一个名额。已成功受理的相同 `request-id` 和相同参数仍会返回原任务，不消耗额外名额。以 `error.code` 为准，无需解析中文。例：上限 2，工坊已占 1，CLI 再提交 2 条：
 
 ```json
 {"ok":false,"exit":4,"error":{"code":"CONCURRENCY_LIMIT","message":"超出并发上限：当前上限 2，运行中 1，剩余 1，本次需要 2 个名额。未提交、未排队。"},"data":{"concurrency":2,"configuredConcurrency":2,"activeJobs":["j0001"],"freeSlots":1,"activeCount":1,"requested":2,"reason":"超出并发上限：当前上限 2，运行中 1，剩余 1，本次需要 2 个名额。未提交、未排队。"}}
 ```
 
-- `settings get`、`settings set` 和 `status` 返回 `configuredConcurrency`（保存的上限）和 `concurrency`（当前队列上限）。`status` 与 `submit --dry-run` 还返回 `activeJobs`（共用队列的在途任务 ID）和 `freeSlots`（剩余并发位，不保证有符合条件的空闲账号）。预览的 `durationConcurrency` 还受指定时长适用的账号数限制。没有可生成账号时，仍保留取回旧任务的并发位。
-- 每条任务始终生成一个视频。`--count 1..4` 是同组独立任务数，不修改调度并发上限。并发不超过账号可用数，同一账号一次只运行一个视频。账号页手动占用需要的账号时，待原账号空闲后再处理，不要用桌面自动化改变用户当前页面。`status.available` 为可接 30 秒的账号数，`availableShort` 包含只支持短视频的账号数。
+- `settings get`、`settings set` 和 `status` 返回 `configuredConcurrency`（保存的上限）和 `concurrency`（当前队列上限）。`status` 与 `submit --dry-run` 还返回 `activeJobs`（所选工坊的在途任务 ID）和 `freeSlots`（剩余并发位，不保证有符合条件的空闲账号）。预览的 `durationConcurrency` 还受指定时长适用的账号数限制。没有可生成账号时，仍保留取回旧任务的并发位。
+- 每条任务生成一个视频或一张图片。`--count 1..4` 是同组独立任务数，不修改调度并发上限。并发不超过账号可用数，同一账号一次只运行一个任务。账号页手动占用需要的账号时，待原账号空闲后再处理，不要用桌面自动化改变用户当前页面。视频模式下 `status.available` 为可接 30 秒的账号数，`availableShort` 包含只支持短视频的账号数。
 - 每类素材分别编号 `@图片1`、`@视频1`、`@音频1`，已有素材 ID 先于新文件。同类按传入顺序；上限 20 张图片、5 个视频、5 个音频。普通提交不覆盖草稿。草稿替换、回填会覆盖编辑器内容。预览的任务编号仅占位。
 - 目录请使用工坊数据目录以外已存在的本地可写目录。`group` 每次提交单独建文件夹，`flat` 平铺。命名标签：{日期}、{时间}、{组号}、{编号}、{序号}、{画幅}、{时长}。自定义保存设置只影响新的任务。
 - 仅允许受信任的同一 Windows 用户本地进程调用。使用本机命名管道，未提供 HTTP 端口。账号操作不输出密码、登录令牌或验证码；账号列表及业务数据仍可能包含邮箱和提示词，勿公开记录。请勿分享用户数据目录。设置进程环境变量 `MUSE_CLI_DISABLED=1` 后重新启动桌面端可禁用接口。CLI 关闭后桌面端继续工作。

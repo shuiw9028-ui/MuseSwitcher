@@ -2,7 +2,7 @@
 
 // The shared picker and management page own only view state. The main process owns all references,
 // collection membership and order. Reusing a reference never imports a copy.
-window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,useDragGrip,draft,preview,attach,toStudio}) {
+window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,useDragGrip,draft,preview,startEdit,attach,toStudio,imageOnly}) {
   const $=id=>document.getElementById(id);
   const picker=$('libraryDialog'), manager=$('libraryView'), grid=$('libGrid'), scroll=$('libScroll');
   const search=$('libSearch'), upload=$('libUploadInput'), unlink=$('unlinkDialog');
@@ -15,7 +15,7 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
   const kinds=[['all','全部'],['image','图片'],['audio','音频'],['video','视频']];
   const sorts=[['custom','自定义'],['name','名称'],['duration','时长'],['size','大小']];
   let files, file, active, items=[], filter='all', target='', source=null;
-  let mode, busy=false, dragged='', edit='', epoch=0, mediaStop=null;
+  let mode, busy=false, edit='', epoch=0, mediaStop=null;
   const durationText=n=>n>0?Math.floor(n/60)+':'+String(Math.floor(n%60)).padStart(2,'0'):'';
   const button=(name,label,handler)=>{
     const el=makeEl('button',name,label);
@@ -106,13 +106,15 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
   }
   function visible(){
     const q=search.value.trim().toLowerCase();
-    return items.filter(a=>(filter==='all'||a.type===filter) && (!q || a.name.toLowerCase().includes(q)));
+    return items.filter(a=>(managing()||!imageOnly()||a.type==='image') && (filter==='all'||a.type===filter) && (!q || a.name.toLowerCase().includes(q)));
   }
   search.oninput=()=>{scroll.scrollTop=0;drawItems();};
   function drawTools(){
     tabs.replaceChildren();
     for(const [key,label] of kinds){
-      const n=key==='all'?items.length:items.filter(a=>a.type===key).length;
+      const images=!managing()&&imageOnly();
+      if(images && key!=='all' && key!=='image')continue;
+      const n=key==='all'&&!images?items.length:items.filter(a=>a.type===(images?'image':key)).length;
       const b=button('',label,()=>{
         filter=key;scroll.scrollTop=0;drawTools();drawItems();
       });
@@ -165,36 +167,16 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
         if(peer)run(()=>move(id,peer.dataset.id,e.key==='ArrowRight'));
       }
     };
-    pick.ondragstart=e=>{
-      dragged=id;e.dataTransfer.effectAllowed='move';
-      e.dataTransfer.setData('application/x-muse-library-id',id);
-      useDragGrip(e);
-      tile.classList.add('dragging');
-    };
-    const side=e=>{
-      const r=tile.getBoundingClientRect();
-      return e.clientX<r.left+r.width/2?'left':'right';
-    };
-    pick.ondragend=()=>{
-      dragged='';
-      tile.classList.remove('dragging');
-      for(const el of grid.querySelectorAll('[data-insert]'))delete el.dataset.insert;
-    };
-    tile.ondragover=e=>{
-      if(!dragged||dragged===id)return;
-      e.preventDefault();e.dataTransfer.dropEffect='move';
-      for(const el of grid.querySelectorAll('[data-insert]'))if(el!==tile)delete el.dataset.insert;
-      tile.dataset.insert=side(e);
-    };
-    tile.ondragleave=e=>{if(!tile.contains(e.relatedTarget))delete tile.dataset.insert;};
-    tile.ondrop=e=>{
-      if(!dragged)return;
-      e.preventDefault();const from=dragged;dragged='';
-      delete tile.dataset.insert;
-      const after=side(e)==='right';
-      run(()=>move(from,id,after));
-    };
   }
+  window.bindLiveOrder(grid,'.lib-tile','id',{
+    start(e,tile){
+      if(file?.sort!=='custom'||!tile.querySelector('.lib-pick')?.draggable)return false;
+      e.dataTransfer.effectAllowed='move';
+      e.dataTransfer.setData('application/x-muse-library-id',tile.dataset.id);
+      useDragGrip(e);
+    },
+    commit:(from,to,after)=>run(()=>move(from,to,after))
+  });
   function drawItems(){
     const shown=visible();
     grid.replaceChildren();
@@ -217,13 +199,33 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
       } else if(a.type==='video') window.videoCovers.bind(art,a);
       if(a.type!=='image')art.append(makeEl('span','lib-duration',durationText(a.duration)||(a.type==='audio'?'音频':'视频')));
       art.append(makeEl('span','lib-mark'));
+      if(a.cut){
+        art.append(makeEl('span','wm-cut-tag','裁剪草稿'));
+        pick.title+=' · 已设置裁剪，提交时生效';
+      }
       pick.append(art,makeEl('span','lib-name',a.name),makeEl('small','',formatBytes(a.size)));
-      const see=()=>preview(shown,index);
+      const editor={collection:file.id,apply:async(original,copy)=>{
+        if(file?.id!==editor.collection)return;
+        selected.delete(original.id);selected.add(copy.id);search.value='';
+        await loadItems(true);note(copy.cut?'已保存裁剪设置，原件不变':'已恢复原素材');
+        Array.from(grid.children).find(t=>t.dataset.id===copy.id)?.scrollIntoView({block:'nearest'});
+      }};
+      const see=()=>preview(shown,index,editor);
+      const selectOnly=()=>{selected.clear();selected.add(a.id);markSelections();};
+      tile.oncontextmenu=e=>window.workshopMedia.menu(e,[
+        ['view','预览素材',see],
+        ['cut','裁剪素材',()=>startEdit(a,editor)],
+        ['copy',a.cut?'复制原件':'复制素材',()=>run(async()=>{await api('copy',{'asset-id':[a.id]});note('已复制素材');})],
+        ['paste','粘贴入库',()=>pasteInto(file.id)],
+        ['add','添加到工坊',()=>{selectOnly();use.click();}],
+        ['link','链接到其他文件',()=>{selectOnly();$('libLink').click();}],
+        ...(managing()?[['remove','从此文件移出',()=>{selectOnly();$('libUnlink').click();}]]:[])
+      ]);
       const zoom=button('lib-zoom','',see);
       zoom.title='预览 '+a.name;zoom.setAttribute('aria-label',zoom.title);
       zoom.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>';
       pick.ondblclick=()=>{if(selected.has(a.id))selected.delete(a.id);else selected.add(a.id);markSelections();see();};
-      if(file.sort==='custom')bindOrder(tile,pick);
+      if(file.sort==='custom'&&(managing()||!imageOnly()))bindOrder(tile,pick);
       tile.append(pick,zoom);grid.append(tile);
     });
     markSelections();
@@ -317,7 +319,7 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
     if(mode==='save'){
       const r=await api('save',{...source,collection:target});
       dialog.close();
-      toast('视频已加入「'+r.file.name+'」','success');
+      toast((r.asset?.type==='image'?'图片':'视频')+'已加入「'+r.file.name+'」','success');
     }else if(mode==='link'){
       const r=await api('link',{collection:target,'asset-id':[...selected]});
       mode='browse';selected.clear();await loadItems(true);
@@ -330,18 +332,108 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
     }
   });
   $('libUpload').onclick=()=>upload.click();
-  upload.onchange=()=>{
-    const paths=Array.from(upload.files,f=>window.museApp.pathForFile(f)).filter(Boolean);
-    upload.value='';
-    if(!paths.length||!managing()||!file||mode!=='browse')return;
+  // The management page and picker share these controls. Capture the
+  // destination at the time of the gesture, never at the end of the read.
+  const visibleLibrary=()=>managing()?!manager.classList.contains('hidden'):picker.open;
+  const editable=t=>t?.closest?.('textarea,input,[contenteditable]:not([contenteditable=false])');
+  const canImport=()=>visibleLibrary()&&mode==='browse'&&form.hidden&&
+    !document.querySelector('dialog[open]:not(#libraryDialog),.modal-backdrop:not(.hidden)');
+  const destination=t=>t?.closest?.('.lib-file')?.dataset.fileId||file?.id||active;
+  function ingest(list,collection,fromClipboard=false){
+    if(!collection||!canImport())return;
+    if(busy)return note('请等当前操作完成后再导入',true);
+    const paths=[],bitmaps=[],rejected=[];
+    if(list.length>120)return note('一次最多导入 120 项',true);
+    for(const f of list){
+      const path=window.museApp.pathForFile(f);
+      if(!managing()&&imageOnly()&&!/^image\//.test(f.type)&&!/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name)){
+        rejected.push({reason:'图像模式仅支持图片'});
+      }else if(path)paths.push(path);
+      else if(f.type==='image/png'&&f.size<=96*1024*1024)bitmaps.push(f);
+      else rejected.push({reason:'无法读取文件，请从本地拖入'});
+    }
     run(async()=>{
       note('正在导入…');
-      const {accepted,rejected}=await api('import',{collection:file.id,paths});
-      filter='all';search.value='';
-      await loadItems();
-      note('已添加 '+accepted.length+' 项'+(rejected.length?' · '+rejected.length+' 项未添加：'+rejected[0].reason:''),!!rejected.length);
+      let count=0;
+      const collect=data=>{count+=data.accepted.length;rejected.push(...data.rejected);};
+      if(paths.length)collect(await api('import',{collection,paths}));
+      for(const f of bitmaps){
+        try{collect(await api('bitmap',{collection,bytes:new Uint8Array(await f.arrayBuffer())}));}
+        catch(e){rejected.push({reason:e.message});}
+      }
+      if(!list.length&&fromClipboard)collect(await api('paste-image',{collection}));
+      if(count){
+        filter='all';search.value='';
+        if(file?.id===collection)await loadItems();else await enter(collection);
+      }
+      note('已添加 '+count+' 项'+(rejected.length?' · '+rejected.length+' 项未添加：'+rejected[0].reason:''),!!rejected.length);
     });
+  }
+  upload.onchange=()=>{
+    const list=Array.from(upload.files);upload.value='';
+    if(list.length&&managing()&&file)ingest(list,file.id);
   };
+  let pendingPaste;
+  function releasePaste(){
+    if(!pendingPaste)return;
+    clearTimeout(pendingPaste.timer);pendingPaste.el.remove();pendingPaste=null;
+  }
+  function pasteInto(collection){
+    if(!canImport()||pendingPaste||busy)return;
+    // Native paste needs an editable focus target. Never insert its text
+    // into a prompt or infer any file paths from arbitrary clipboard text.
+    const el=makeEl('div','lib-paste-target');
+    el.contentEditable='true';el.tabIndex=-1;
+    dialog.append(el);el.focus({preventScroll:true});
+    const fallback=()=>{
+      if(pendingPaste?.el!==el)return;
+      releasePaste();ingest([],collection,true);
+    };
+    pendingPaste={el,collection,timer:setTimeout(fallback,650)};
+    api('paste').catch(fallback);
+  }
+  document.addEventListener('paste',e=>{
+    if(!canImport()||(!pendingPaste&&editable(e.target)))return;
+    const collection=pendingPaste?.collection||destination(e.target);
+    const list=Array.from(e.clipboardData?.files||[]);
+    e.preventDefault();e.stopPropagation();releasePaste();
+    ingest(list,collection,true);
+  },true);
+  document.addEventListener('keydown',e=>{
+    if(!(e.ctrlKey||e.metaKey)||e.altKey||e.shiftKey||e.key.toLowerCase()!=='v'||editable(e.target)||!canImport())return;
+    e.preventDefault();e.stopPropagation();
+    if(!e.repeat)pasteInto(destination(e.target));
+  },true);
+  let hovered;
+  function clearDrop(){
+    hovered?.classList.remove('drop-here');hovered=null;scroll.classList.remove('lib-dropping');
+  }
+  for(const host of [manager,picker]){
+    host.addEventListener('contextmenu',e=>{
+      if(!canImport()||editable(e.target))return;
+      const collection=destination(e.target);
+      window.workshopMedia.menu(e,[['paste','粘贴入库',()=>pasteInto(collection)]]);
+    });
+    host.addEventListener('dragover',e=>{
+      if(!e.dataTransfer?.types.includes('Files')||!canImport())return;
+      e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect=busy?'none':'copy';
+      if(busy)return;
+      const folder=e.target.closest('.lib-file');
+      if(hovered!==folder){clearDrop();hovered=folder;folder?.classList.add('drop-here');}
+      scroll.classList.add('lib-dropping');
+    });
+    host.addEventListener('dragleave',e=>{if(!host.contains(e.relatedTarget))clearDrop();});
+    host.addEventListener('drop',e=>{
+      clearDrop();
+      if(!e.dataTransfer?.types.includes('Files')||!canImport())return;
+      e.preventDefault();e.stopPropagation();
+      ingest(Array.from(e.dataTransfer.files),destination(e.target));
+    });
+  }
+  window.addEventListener('library-added',e=>{
+    if(!visibleLibrary()||mode!=='browse'||!form.hidden)return;
+    if(!file)run(folders);else if(e.detail===file.id)run(()=>loadItems(true));
+  });
   $('libUnlink').onclick=()=>{
     if(!managing()||!file||!selected.size)return;
     const collection=file.id, ids=[...selected];
@@ -363,6 +455,7 @@ window.createAssetLibrary = function({makeEl,formatBytes,toast,assetThumbSvg,use
     if(!form.hidden)hideEdit();
   };
   function reset(){
+    releasePaste();clearDrop();
     stopMedia();hideEdit();grid.replaceChildren();selected.clear();items=[];source=file=null;
     filter='all';search.value='';search.hidden=$('libUpload').hidden=tools.hidden=true;
     $('libUnlink').hidden=$('libLink').hidden=$('libClear').hidden=true;

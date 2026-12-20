@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 const {schema} = require('./cli-schema');
-const {ASSET_LIMITS, MAX_ASSET_SIZE, classifyAsset, sanitizeOriginalName, RATIOS} = require('./media');
+const {ASSET_LIMITS, MAX_ASSET_SIZE, classifyAsset, imageHeader, sanitizeOriginalName, RATIOS} = require('./media');
 const videoSave = require('./video-save');
 const {identify,label} = require('./agent-registry');
 const {verifyOutputs} = require('./cli-result');
@@ -38,7 +38,7 @@ function parse({args,input,cwd}) {
   const def=schema.commands[cmd], o=Object.create(null);
   const pos=def.positional.replace('?','');
   function set(key,v) {
-    if (key==='concurrency') throw fault('READ_ONLY_SETTING','并发上限只读。只能在视频工坊右上角调整。');
+    if (['concurrency','image-concurrency','imageConcurrency'].includes(key)) throw fault('READ_ONLY_SETTING','并发上限只读。请在客户端右上角「更多设置」中选择对应工坊调整。');
     check((pos && key===pos)||def.options.includes(key)||schema.globalOptions.includes(key),'不支持此参数：'+key);
     if(schema.repeatable.includes(key)) {
       const values=Array.isArray(v)?v:[v];
@@ -79,7 +79,9 @@ function parse({args,input,cwd}) {
     check(/^(?:j|#)?\d{1,12}$/i.test(String(o.id)),'无效的任务编号');
     o.id='j'+String(Number(String(o.id).replace(/^[j#]/i,''))).padStart(4,'0');
   }
-  if(own(o,'ratio')) check(RATIOS.has(o.ratio),'不支持的比例：'+[...RATIOS].join('、'));
+  if(own(o,'kind'))check(['video','image'].includes(o.kind),'--kind 仅支持 image 或 video');
+  if(o.kind==='image')check(!['duration','bgm','language','subtitles'].some(k=>own(o,k)),'图片任务不能设置时长、音乐、语言或字幕');
+  if(own(o,'ratio')) check(o.ratio==='smart'||RATIOS.has(o.ratio),'不支持的比例：'+[...RATIOS].join('、'));
   for(const key of ['bgm','subtitles','auto-login']) if(own(o,key)) o[key]=boolean(o[key],key);
   if(own(o,'language')) {
     check(schema.constraints.language.includes(o.language),'不支持的语言，请查看 muse schema');
@@ -105,14 +107,17 @@ function labeled(assets) {
 async function prepareAssets(store,o) {
   const assets=[],counts={image:0,video:0,audio:0};
   const ids=o['asset-id']||[],files=o.asset||[];
+  if(o.kind==='image')check(ids.length+files.length<=10,'图片工坊最多支持 10 张参考图');
   check(new Set(ids).size===ids.length && files.length+ids.length<=30,'素材 ID 重复或数量超过限制');
   const add=a=>{
+    if(o.kind==='image')check(a.type==='image','图片工坊只支持图片参考');
     check(++counts[a.type]<=ASSET_LIMITS[a.type],labels[a.type]+' 超过上限 '+ASSET_LIMITS[a.type]);
     assets.push(a);
   };
   for(const id of ids) {
     const a=/^[a-f0-9-]{36}$/i.test(id) && store.publicAssetById(id);
     check(a && fs.existsSync(store.pathFor(id)),'素材不存在：'+id,'ASSET_NOT_FOUND');
+    if(o.kind==='image')check(imageHeader(store.pathFor(id)),'仅支持有效图片参考');
     add(a);
   }
   for(const f of files) {
@@ -120,6 +125,7 @@ async function prepareAssets(store,o) {
     const stat=kind && await fs.promises.stat(f).catch(()=>null);
     check(kind && stat?.isFile() && stat.size>0 && stat.size<=MAX_ASSET_SIZE[kind.type],
       '素材不存在、类型不支持、为空或过大：'+path.basename(f),'INVALID_ASSET');
+    if(o.kind==='image')check(imageHeader(f),'仅支持有效图片参考');
     add({id:'preview-'+assets.length,...kind,name:sanitizeOriginalName(path.basename(f)),size:stat.size});
   }
   return assets.sort((a,b)=>keys.indexOf(a.type)-keys.indexOf(b.type));
@@ -160,7 +166,7 @@ function createRouter(ctx) {
   });
   function publicJob(j,detail=false) {
     const {id,groupId,groupSeq,groupIndex,groupSize,status,stage,params,accountId,attempts,createdAt,startedAt,finishedAt,message,error,quotaError,requestId}=j;
-    return {id,historyId:j.historyId,groupSeq,groupId:groupId||id,groupIndex:groupIndex||1,groupSize:groupSize||1,agent:j.agent,status,stage,params,accountId,attempts,createdAt,startedAt,finishedAt,
+    return {id,kind:params?.kind||'video',historyId:j.historyId,groupSeq,groupId:groupId||id,groupIndex:groupIndex||1,groupSize:groupSize||1,agent:j.agent,status,stage,params,accountId,attempts,createdAt,startedAt,finishedAt,
       message,error,quotaError,requestId,warnings:j.warnings||[],
       qualityStatus:j.warnings?.length?'warning':status==='succeeded'?'ok':'pending',outputs:outputs(j),...(detail?{prompt:j.promptOriginal,assets:labeled(j.assets||[])}:{})};
   }
@@ -183,7 +189,8 @@ function createRouter(ctx) {
   }
   async function wait(ids,timeout,closed,extra,collect=false) {
     const checked=new Set(ids.filter(id=>get(id).retrieving));
-    const autoRead = j => collect && accounts?.getSettings().autoMode === true &&
+    const automatic=j=>accounts?.getSettings()[j.params?.kind==='image'?'imageAutoMode':'autoMode']===true;
+    const autoRead = j => collect && automatic(j) &&
       j.status==='pending_download' && !j.autoRetrieveUsed && !j.turnIsolated;
     const deadline=Date.now()+(timeout||1200)*1000;
     while(!closed()){
@@ -207,7 +214,7 @@ function createRouter(ctx) {
         const data=batch(ids,extra);
         if(data.jobs.every(j=>j.status==='succeeded' && j.outputs.length>=(j.params?.count||1) &&
             j.outputs.every(o=>o.path || (o.exportPath && fs.existsSync(o.exportPath))))) return data;
-        const message = collect && current.some(j=>j.status==='pending_download') && !accounts?.getSettings().autoMode
+        const message = collect && current.some(j=>j.status==='pending_download'&&!automatic(j))
           ? '自动模式已关闭。原任务待取回，可手动使用 jobs retrieve，不要重新提交。'
           : '任务已停止等待，请查看各任务状态及错误。';
         throw fault('TASK_INCOMPLETE',message,6,data);
@@ -237,15 +244,25 @@ function createRouter(ctx) {
         return batch(previous.map(j=>j.id),{requestId,reused:true});
       }
     }
-    const base=o.draft ? await call('draft get') : null;
+    const base=o.draft ? await call('draft get',{kind:o.kind||'video'}) : null;
     const prompt=base?.prompt ?? (o['prompt-file']?textFile(o['prompt-file'],readTextFileAuto):o.prompt||'');
     check((draft || prompt.trim()) && prompt.length<=16000,'请提供非空提示词，最多 16000 字');
-    const params={ratio:o.ratio??base?.params.ratio??'16:9',duration:o.duration??base?.params.duration??30,count:1,
+    const params=o.kind==='image'?{kind:'image',ratio:o.ratio??base?.params.ratio??'1:1',count:1}:{ratio:o.ratio??base?.params.ratio??'16:9',duration:o.duration??base?.params.duration??30,count:1,
       more:{subtitles:o.subtitles??base?.params.more?.subtitles??false,bgm:o.bgm??base?.params.more?.bgm??false,
         language:o.language??base?.params.more?.language??'自动'}};
     const count=o.count||1;
-    const input=base?{'asset-id':base.assets.map(a=>a.id)}:o;
+    const input=base?{kind:o.kind,'asset-id':base.assets.map(a=>a.id)}:o;
     const preview=await prepareAssets(assets,input);
+    if(base){
+      for(const a of preview){
+        const ref=base.assets.find(item=>item.id===a.id);
+        if(ref?.cut)a.cut=ref.cut;
+      }
+      if(o.ratio==null && base.params.ratioChoice==='reference'){
+        check(params.ratio!=='reference'&&preview.some(a=>a.id===base.params.ratioAssetId),'草稿画幅参考不可用，请先在工坊重新指定');
+        Object.assign(params,{ratioChoice:'reference',ratioAssetId:base.params.ratioAssetId});
+      }
+    }
     const valid=new Set(labeled(preview).map(a=>a.ref));
     for(const match of prompt.matchAll(/@(?:图片|视频|音频)\d+/g)) check(valid.has(match[0]),'没有对应素材：'+match[0],'MISSING_REFERENCE');
     if(o['dry-run']) return {dryRun:true,prompt,params,count,assets:labeled(preview),...(await call('preview',{prompt,params,assets:preview,count}))};
@@ -260,15 +277,18 @@ function createRouter(ctx) {
     return {total:rows.length,offset:start,next:end<rows.length?end:null,items:rows.slice(start,end).map(convert)};
   }
   async function execute(cmd,o,agent) {
+    const kind=o.kind||'video';
+    const sameKind=j=>(j.params?.kind||'video')===kind;
+    const history=kind==='image'?jobs.data.imageHistory:jobs.data.history;
     if(cmd==='status'){
       const counts={};
-      for(const j of jobs.data.jobs) counts[j.status]=(counts[j.status]||0)+1;
+      for(const j of jobs.data.jobs.filter(sameKind)) counts[j.status]=(counts[j.status]||0)+1;
       return {version:schema.version,protocol:1,pid:process.pid,queue:counts,
-        warningCount:jobs.data.jobs.filter(j=>j.warnings?.length).length,...await call('status')};
+        warningCount:jobs.data.jobs.filter(j=>sameKind(j)&&j.warnings?.length).length,...await call('status',{kind})};
     }
     if(cmd==='open'){
       const view=o.view||'studio';
-      check(['studio','accounts','library','monitor','guide'].includes(view),'页面名称无效');
+      check(['studio','images','accounts','library','monitor','guide'].includes(view),'页面名称无效');
       show();return call(cmd,{view});
     }
     if(cmd==='accounts import') {
@@ -315,8 +335,9 @@ function createRouter(ctx) {
       return {assets:labeled(await materialize(assets,o,await prepareAssets(assets,o)))};
     }
     if(cmd==='settings get'){
-      const {concurrency,configuredConcurrency}=await call('queue limit');
-      return {...accounts.getSettings(),concurrency,configuredConcurrency};
+      const {concurrency,configuredConcurrency}=await call('queue limit',{kind});
+      const settings=accounts.getSettings();
+      return {...settings,concurrency,configuredConcurrency,autoMode:kind==='image'?settings.imageAutoMode:settings.autoMode};
     }
     if(cmd==='settings set'){
       check(own(o,'auto-login'),'请指定 --auto-login on 或 off');
@@ -325,37 +346,37 @@ function createRouter(ctx) {
       return {...next,concurrency,configuredConcurrency};
     }
     if(cmd.startsWith('save ')){
-      const config=videoSave.load(dir);
-      if(cmd==='save get') return {config,tags:videoSave.tags,defaults:videoSave.defaults};
-      check(!o.reset || Object.keys(o).length===1,'--reset 不可和其他参数混用');
+      const config=videoSave.load(dir,kind), defaults=videoSave.defaultsFor(kind);
+      if(cmd==='save get') return {config,tags:videoSave.tags.filter(t=>kind!=='image'||t!=='时长'),defaults};
+      check(!o.reset || Object.keys(o).filter(k=>k!=='kind').length===1,'--reset 不可和其他参数混用');
       let next;
       try {
         const patch=Object.fromEntries(['directory','mode','name','folder'].filter(k=>own(o,k)).map(k=>[k,o[k]]));
-        next=videoSave.settings(o.reset?videoSave.defaults:{...config,...patch});
+        next=videoSave.settings(o.reset?defaults:{...config,...patch});
         if(next.directory) next.directory=await videoSave.checkRoot(dir,next.directory);
       } catch {throw fault('INVALID_SAVE_OPTIONS','请检查目录、分文件模式和命名模板。');}
       const seq=jobs.data.nextSeq;
-      const preview=videoSave.names(next,{id:'j'+seq,seq,groupSeq:jobs.data.nextGroupSeq,createdAt:Date.now(),params:{duration:o.duration||30,ratio:o.ratio||'16:9'}}).relative;
-      if(cmd==='save set') videoSave.save(dir,next);
+      const preview=videoSave.names(next,{id:'j'+seq,seq,groupSeq:kind==='image'?jobs.data.nextImageGroupSeq:jobs.data.nextGroupSeq,createdAt:Date.now(),params:{kind,duration:o.duration||30,ratio:o.ratio||(kind==='image'?'1:1':'16:9')}}).relative;
+      if(cmd==='save set') videoSave.save(dir,next,kind);
       return {config:next,preview};
     }
     if(cmd==='submit'||cmd==='draft set') return create(cmd,o,agent);
-    if(cmd==='draft get'||cmd==='draft clear') return call(cmd);
+    if(cmd==='draft get'||cmd==='draft clear') return call(cmd,{kind});
     if(cmd.startsWith('history ')) {
       const action=cmd.slice(8);
       if(action==='files') {
-        const {activeId,files}=jobs.data.history;
-        return {activeId,files:files.map(f=>({...f,groups:new Set(jobs.data.jobs.filter(j=>j.historyId===f.id).map(j=>j.groupId||j.id)).size}))};
+        const {activeId,files}=history;
+        return {activeId,files:files.map(f=>({...f,groups:new Set(jobs.data.jobs.filter(j=>sameKind(j)&&j.historyId===f.id).map(j=>j.groupId||j.id)).size}))};
       }
       if(action!=='create')check(o.collection,'请指定 --collection 记录文件 ID');
       if(action==='remove')check(o.yes,'删除空文件需要 --yes');
       if(action==='rename')check(o.name,'请指定 --name');
-      return call('history action',{action,collection:o.collection,name:o.name,ids:o.id?[o.id]:[]});
+      return call('history action',{kind,action,collection:o.collection,name:o.name,ids:o.id?[o.id]:[]});
     }
     if(cmd==='jobs list') {
-      if(o.collection)check(jobs.data.history.files.some(f=>f.id===o.collection),'找不到记录文件');
+      if(o.collection)check(history.files.some(f=>f.id===o.collection),'找不到记录文件');
       if(o.status) check(['queued','running','succeeded','canceled','failed','pending_download','warning'].includes(o.status),'未知任务状态');
-      return page(jobs.data.jobs.filter(j=>(!o.collection||o.collection===j.historyId)&&(!o.status||(o.status==='warning'?j.warnings?.length:o.status===j.status))&&(!o['request-id']||o['request-id']===j.requestId))
+      return page(jobs.data.jobs.filter(j=>sameKind(j)&&(!o.collection||o.collection===j.historyId)&&(!o.status||(o.status==='warning'?j.warnings?.length:o.status===j.status))&&(!o['request-id']||o['request-id']===j.requestId))
         .sort((a,b)=>b.seq-a.seq),o,j=>publicJob(j));
     }
     const job=get(o.id);
@@ -363,7 +384,7 @@ function createRouter(ctx) {
     if(cmd==='jobs trace') return {id:o.id,events:(job.trace||[]).slice(-(o.limit||240))};
     if(cmd==='jobs export'||cmd==='jobs play') {
       const out=outputs(job).find(item=>item.index===(o.index||1));
-      check(out?.path,'该视频尚未保存或文件已丢失','NO_OUTPUT',4);
+      check(out?.path,'该成品尚未保存或文件已丢失','NO_OUTPUT',4);
       if(cmd==='jobs play'){show();return call(cmd,{id:o.id,index:out.index});}
       check(o.directory,'请指定 --directory');
       const root=await videoSave.checkRoot(dir,o.directory).catch(()=>null);

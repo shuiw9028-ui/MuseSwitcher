@@ -8,7 +8,15 @@ const totp = require('./totp');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_RE = /^\+?[\d][\d\s()-]{5,}$/;
 const QUOTA_BLOCK_MS = 7 * 24 * 60 * 60 * 1000;
-const VIEWS = ['accounts', 'studio', 'library'];
+const VIEWS = ['accounts', 'studio', 'images', 'agent', 'library'];
+
+// A manual mark is independent of service deadlines and measured durations.
+function cleanMark(mark) {
+  if(!mark||!['mild','moderate','severe'].includes(mark.level)||
+      !Array.isArray(mark.tags)||!mark.tags.length||mark.tags.length>8||
+      mark.tags.some(t=>typeof t!=='string'||!t.trim()||t.length>12||/[\x00-\x1f\x7f]/.test(t)))return null;
+  return {level:mark.level,tags:[...new Set(mark.tags.map(t=>t.trim()))]};
+}
 
 function clampInt(value, min, max, fallback) {
   const num = Number(value);
@@ -25,8 +33,10 @@ function cleanSettings(input) {
   const src = input && typeof input === 'object' ? input : {};
   return {
     autoLogin: src.autoLogin !== false,
+    imageAutoMode: src.imageAutoMode===true,
     autoMode: src.autoMode === true,
     view: VIEWS.includes(src.view) ? src.view : '',
+    imageConcurrency: clampInt(src.imageConcurrency, 1, 4, 2),
     concurrency: clampInt(src.concurrency, 1, 4, 2),
     guideMutedOn: cleanDateKey(src.guideMutedOn),
   };
@@ -153,7 +163,11 @@ class AccountStore {
             const clean = { ...account };
             // The old local weekly counter and its cooldown are intentionally
             // dropped. Keep user pauses separate from service quota deadlines.
-            clean.manualQuotaBlocked = account.manualQuotaBlocked === true;
+            const mark=cleanMark(account.manualMark);
+            if(account.manualQuotaBlocked===true && !mark?.tags.includes('额度不足')){
+              clean.manualMark={level:mark?.level||'severe',tags:['额度不足',...(mark?.tags||[]).slice(0,7)]};
+            }else clean.manualMark=mark;
+            clean.manualQuotaBlocked=!!clean.manualMark?.tags.includes('额度不足');
             if (Object.prototype.hasOwnProperty.call(clean, 'videoUsage')) {
               delete clean.videoUsage;
               migrated = true;
@@ -232,9 +246,13 @@ class AccountStore {
 
   updateSettings(patch = {}) {
     const previous = this.getSettings();
+    if (typeof patch.imageAutoMode==='boolean')this.data.settings.imageAutoMode=patch.imageAutoMode;
     if (typeof patch.autoMode === 'boolean') this.data.settings.autoMode = patch.autoMode;
     if (typeof patch.autoLogin === 'boolean') this.data.settings.autoLogin = patch.autoLogin;
     if (VIEWS.includes(patch.view)) this.data.settings.view = patch.view;
+    if (patch.imageConcurrency !== undefined) {
+      this.data.settings.imageConcurrency = clampInt(patch.imageConcurrency, 1, 4, this.data.settings.imageConcurrency);
+    }
     if (patch.concurrency !== undefined) {
       this.data.settings.concurrency = clampInt(patch.concurrency, 1, 4, this.data.settings.concurrency);
     }
@@ -256,24 +274,35 @@ class AccountStore {
     return true;
   }
 
-  setManualQuota(id, blocked) {
-    const account = this.data.accounts.find(a=>a.id===id);
-    if (!account || typeof blocked !== 'boolean') return null;
-    const old = account.manualQuotaBlocked;
-    account.manualQuotaBlocked = blocked;
-    try { this.save(); }
-    catch (e) { account.manualQuotaBlocked=old; throw e; }
-    return {id,manualQuotaBlocked:blocked,quotaBlockedUntil:Number(account.quotaBlockedUntil)||0};
+  setManualMark(id, value) {
+    const account=this.data.accounts.find(a=>a.id===id);
+    const manualMark=cleanMark(value);
+    if(!account || (value!==null&&!manualMark))return null;
+    const before={manualMark:account.manualMark,manualQuotaBlocked:account.manualQuotaBlocked};
+    account.manualMark=manualMark;
+    account.manualQuotaBlocked=!!manualMark?.tags.includes('额度不足');
+    try {this.save();}
+    catch(e){Object.assign(account,before);throw e;}
+    return {id,manualMark,manualQuotaBlocked:account.manualQuotaBlocked,quotaBlockedUntil:Number(account.quotaBlockedUntil)||0};
   }
 
-  markVideoQuotaBlocked(id, until) {
+  setManualQuota(id, blocked) {
+    const account=this.data.accounts.find(a=>a.id===id);
+    if(!account||typeof blocked!=='boolean')return null;
+    const tags=(account.manualMark?.tags||[]).filter(t=>t!=='额度不足');
+    if(blocked)tags.unshift('额度不足');
+    return this.setManualMark(id,tags.length?{level:account.manualMark?.level||'severe',tags}:null);
+  }
+
+  markVideoQuotaBlocked(id, until, kind='video') {
     const account = this.data.accounts.find(a => a.id === id);
     if (!account) return null;
     const target = Number(until) > 0 ? Number(until) : Date.now() + QUOTA_BLOCK_MS;
-    account.quotaBlockedUntil = Math.max(Number(account.quotaBlockedUntil) || 0, target);
+    const key=kind==='image'?'imageQuotaBlockedUntil':'quotaBlockedUntil';
+    account[key] = Math.max(Number(account[key]) || 0, target);
     account.updatedAt = Date.now();
     this.save();
-    return { quotaBlockedUntil: account.quotaBlockedUntil };
+    return { quotaBlockedUntil: account[key] };
   }
 
   // Sequence, not completion time: late retrieval of an older video must
@@ -333,8 +362,10 @@ class AccountStore {
       createdAt: account.createdAt || 0,
       updatedAt: account.updatedAt || 0,
       lastUsedAt: account.lastUsedAt || 0,
+      imageQuotaBlockedUntil: Number(account.imageQuotaBlockedUntil) || 0,
       quotaBlockedUntil: Number(account.quotaBlockedUntil) || 0,
       manualQuotaBlocked: account.manualQuotaBlocked === true,
+      manualMark: cleanMark(account.manualMark),
       modelLimited: !!account.modelLimited,
       durationWarning: account.durationWarning || null,
     };

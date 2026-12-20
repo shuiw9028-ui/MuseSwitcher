@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 const { AccountStore, parseAccountText, partitionFor } = require('./lib/accounts');
-const { AssetStore, JobStore, VIDEO_EXTS, RATIOS, AVATAR_DIGESTS } = require('./lib/media');
+const { AssetStore, JobStore, VIDEO_EXTS, framing, imageHeader, AVATAR_DIGESTS } = require('./lib/media');
 const twoFa = require('./lib/twofa');
 const videoSave = require('./lib/video-save');
 const videoOptions = require('./lib/video-options');
@@ -211,8 +211,8 @@ function generationsDir() {
   return path.join(dataDir(), 'generations');
 }
 
-function draftFilePath() {
-  return path.join(dataDir(), 'studio-draft.json');
+function draftFilePath(kind) {
+  return path.join(dataDir(), kind==='image'?'image-draft.json':'studio-draft.json');
 }
 
 function sanitizePromptTokens(raw) {
@@ -232,22 +232,30 @@ function sanitizePromptTokens(raw) {
   return tokens;
 }
 
-function readStudioDraft() {
+function draftCut(asset,cuts) {
+  if(!asset||!cuts||!Object.hasOwn(cuts,asset.id))return asset;
+  return {...asset,cut:require('./lib/edit-media').cleanCut(asset.type,cuts[asset.id])};
+}
+
+function readStudioDraft(kind) {
   try {
-    const file = draftFilePath();
+    const file = draftFilePath(kind);
     if (!fs.existsSync(file)) return null;
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!parsed || typeof parsed !== 'object') return null;
     const assets = (Array.isArray(parsed.assetIds) ? parsed.assetIds : [])
-      .map((id) => assetStore.publicAssetById(String(id)))
-      .filter(Boolean)
-      .slice(0, 80);
+      .map(id=>{
+        const a=assetStore.publicAssetById(String(id));
+        try{return draftCut(a,parsed.cuts);}catch{return a;}
+      })
+      .filter(a=>a && (kind!=='image'||a.type==='image'))
+      .slice(0, kind==='image'?10:80);
     const params = parsed.params && typeof parsed.params === 'object' ? parsed.params : {};
     return {
       assets,
       promptTokens: Array.isArray(parsed.promptTokens) ? parsed.promptTokens : [],
-      params: {
-        ratio: RATIOS.has(String(params.ratio || '')) ? String(params.ratio) : '16:9',
+      params: kind==='image'?{kind,...framing(params,true),count:Math.min(4,Math.max(1,Number(params.count)||1))}:{
+        ...framing(params,true),
         count: Math.max(1, Math.min(4, Math.floor(Number(params.count) || 1))),
         duration: Math.max(4, Math.min(30, Math.floor(Number(params.duration) || 30))),
         more: videoOptions.fromDraft(params.more, parsed.version),
@@ -261,6 +269,9 @@ function readStudioDraft() {
 }
 
 function writeStudioDraft(payload = {}) {
+  const kind = payload.params?.kind;
+  if (kind==='image' && (payload.assetIds?.length>10 || payload.assetIds?.some(id=>assetStore.publicAssetById(id)?.type!=='image')))
+    throw Error('图片工坊只支持图片参考，最多 10 张');
   const assetIds = (Array.isArray(payload.assetIds) ? payload.assetIds : [])
     .filter((id) => typeof id === 'string' && assetStore.publicAssetById(id))
     .slice(0, 80);
@@ -270,9 +281,11 @@ function writeStudioDraft(payload = {}) {
     version: 2,
     savedAt: Date.now(),
     assetIds,
+    cuts:Object.fromEntries(assetIds.filter(id=>payload.cuts&&Object.hasOwn(payload.cuts,id))
+      .map(id=>[id,draftCut(assetStore.publicAssetById(id),payload.cuts).cut])),
     promptTokens: tokens,
-    params: {
-      ratio: RATIOS.has(String(params.ratio || '')) ? String(params.ratio) : '16:9',
+    params: kind==='image'?{kind,...framing(params,true),count:Math.min(4,Math.max(1,Number(params.count)||1))}:{
+      ...framing(params,true),
       count: Math.max(1, Math.min(4, Math.floor(Number(params.count) || 1))),
       duration: Math.max(4, Math.min(30, Math.floor(Number(params.duration) || 30))),
       more: videoOptions.normalize(params.more),
@@ -280,10 +293,10 @@ function writeStudioDraft(payload = {}) {
     activeTab: ['all', 'image', 'video', 'audio'].includes(payload.activeTab) ? payload.activeTab : 'all',
   };
   fs.mkdirSync(dataDir(), { recursive: true });
-  const temp = `${draftFilePath()}.tmp`;
+  const temp = `${draftFilePath(kind)}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(draft, null, 2), 'utf8');
-  try { fs.renameSync(temp, draftFilePath()); } catch {
-    fs.writeFileSync(draftFilePath(), JSON.stringify(draft, null, 2), 'utf8');
+  try { fs.renameSync(temp, draftFilePath(kind)); } catch {
+    fs.writeFileSync(draftFilePath(kind), JSON.stringify(draft, null, 2), 'utf8');
     try { fs.unlinkSync(temp); } catch {}
   }
   return draft;
@@ -292,7 +305,7 @@ function writeStudioDraft(payload = {}) {
 function resolveGenerationFile(jobId, file) {
   if (!/^j\d{4,}$/i.test(String(jobId || ''))) return null;
   const name = path.basename(String(file || ''));
-  if (!/^video-\d+(?:-verified)?\.(mp4|webm|mov)$/i.test(name)) return null;
+  if (!/^(?:image-1(?:-hd)?|preview)\.png$/i.test(name) && !/^video-\d+(?:-verified)?\.(mp4|webm|mov)$/i.test(name)) return null;
   const root = generationsDir();
   const target = path.resolve(root, jobId, name);
   if (!target.startsWith(path.resolve(root) + path.sep)) return null;
@@ -314,6 +327,7 @@ function mimeForMediaFile(file) {
   return audio[ext] || 'application/octet-stream';
 }
 
+const roomFiles = require('./lib/room-files');
 const { mediaResponse } = require('./lib/local-media');
 
 function registerMediaProtocol() {
@@ -326,6 +340,8 @@ function registerMediaProtocol() {
         file = assetStore.resolveUrl(parts[0], parts[1]);
       } else if (url.hostname === 'output' && parts.length === 2) {
         file = resolveGenerationFile(parts[0], parts[1]);
+      } else if(url.hostname==='room'&&parts.length===1){
+        file=roomFiles.roomPath(dataDir(),parts[0]);
       }
       if (!file || !fs.existsSync(file)) return new Response('Not found', { status: 404 });
       return await mediaResponse(file, request, mimeForMediaFile(file));
@@ -333,6 +349,12 @@ function registerMediaProtocol() {
       return new Response('Not found', { status: 404 });
     }
   });
+}
+
+function previewOnly(job) {
+  const o=job?.outputs?.[0];
+  return job?.params?.kind==='image' && job.outputs?.length===1 && o.file==='image-1.png' &&
+    (Math.max(o.width,o.height)<=512||o.width===498||o.height===498);
 }
 
 function sanitizeJobOutput(jobId, output) {
@@ -451,6 +473,7 @@ function registerIpc() {
   });
   if (ipcRegistered) return;
   ipcRegistered = true;
+  roomFiles.install({ipcMain,dialog,window:()=>mainWindow,dir:dataDir()});
 
   const {createPrompt,savePrompt,formats} = require('./lib/cli-prompt');
   const cliBoard = (event) => {
@@ -484,10 +507,15 @@ function registerIpc() {
 
   ipcMain.handle('accounts:list', async () => ({ ok: true, ...(await listAccountsWithStatus()) }));
 
+  ipcMain.handle('accounts:mark', (event,id,mark)=>{
+    if(event.sender!==mainWindow?.webContents||event.senderFrame!==event.sender.mainFrame)return {ok:false};
+    const saved=store.setManualMark(id,mark);
+    return saved?{ok:true,...saved}:{ok:false,error:'账号不存在或标注无效'};
+  });
   ipcMain.handle('accounts:quota', (event, id, blocked) => {
     if (event.sender !== mainWindow?.webContents) return {ok:false};
     const a = store.setManualQuota(id, blocked);
-    return a ? {ok:true,id:a.id,manualQuotaBlocked:a.manualQuotaBlocked,quotaBlockedUntil:a.quotaBlockedUntil}
+    return a ? {ok:true,...a}
       : {ok:false,error:'账号不存在或标记无效'};
   });
   ipcMain.handle('accounts:import', (_event,text) => importAccounts(text));
@@ -535,11 +563,11 @@ function registerIpc() {
   ipcMain.handle('video-save:options', async (event, action, raw = {}) => {
     if (!mainWindow || event.sender !== mainWindow.webContents) return {ok:false,error:'窗口不可用'};
     try {
-      const config = videoSave.load(dataDir());
-      if (action === 'read') return {ok:true,config,defaults:videoSave.defaults,tags:videoSave.tags};
+      const config = videoSave.load(dataDir(),raw.kind);
+      if (action === 'read') return {ok:true,config,defaults:videoSave.defaultsFor(raw.kind),tags:videoSave.tags.filter(t=>raw.kind!=='image'||t!=='时长')};
       if (action === 'choose') {
         const result = await dialog.showOpenDialog(mainWindow, {
-          title:'选择视频保存位置', defaultPath:config.directory || app.getPath('videos'),
+          title:'选择保存位置', defaultPath:config.directory || app.getPath(raw.kind==='image'?'pictures':'videos'),
           properties:['openDirectory','createDirectory'],
         });
         if (result.canceled || !result.filePaths[0]) return {ok:false,canceled:true};
@@ -552,12 +580,12 @@ function registerIpc() {
       }
       if (action === 'preview') {
         const seq = jobStore.data.nextSeq;
-        const job = {id:'j'+seq,seq,groupSeq:jobStore.data.nextGroupSeq,createdAt:Date.now(),params:raw.params};
+        const job = {id:'j'+seq,seq,groupSeq:raw.kind==="image"?jobStore.data.nextImageGroupSeq:jobStore.data.nextGroupSeq,createdAt:Date.now(),params:raw.params};
         return {ok:true,preview:videoSave.names(next,job).relative};
       }
       if (action !== 'save') throw Error('未知的保存选项');
       if (next.directory) await videoSave.checkRoot(dataDir(),next.directory);
-      videoSave.save(dataDir(),next);
+      videoSave.save(dataDir(),next,raw.kind);
       chosenDirectory = '';
       return {ok:true};
     } catch (error) {
@@ -569,20 +597,54 @@ function registerIpc() {
     return { ok: true, settings: store.updateSettings(patch || {}) };
   });
 
+  function checkedPNG(bytes) {
+    if(!(bytes instanceof Uint8Array)||bytes.length<33||bytes.length>96*1024*1024)
+      throw Error('图片数据不可用或过大');
+    const png=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    const w=png.readUInt32BE(16),h=png.readUInt32BE(20);
+    if(png.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||!w||!h||w*h>40000000)
+      throw Error('图片无效或尺寸过大');
+    return png;
+  }
+  async function storePNG(png,collection,name){
+    const {activeId,files}=await library('files');
+    const folder=files.find(f=>f.id===(collection||activeId));
+    if(!folder)throw Error('找不到目标文件夹');
+    const tmp=path.join(app.getPath('temp'),crypto.randomUUID()+'.png');
+    await fs.promises.writeFile(tmp,png,{flag:'wx'});
+    try{
+      const result=await assetStore.addFiles([tmp],{},{collection:folder.id,libraryOnly:true,name});
+      return {...result,folder};
+    }finally{await fs.promises.unlink(tmp).catch(()=>{});}
+  }
   ipcMain.handle('library:action',async (event,op,payload)=>{
     if(event.sender!==mainWindow?.webContents || event.senderFrame!==event.sender.mainFrame)
       throw Error('只允许在工坊中使用资产库');
-    try { return {ok:true,data:await library(op,payload)}; }
+    try {
+      // Use Chromium's native FileList for copied files. No clipboard polling.
+      if(op==='paste'){event.sender.paste();return {ok:true};}
+      if(op==='bitmap'||op==='paste-image'){
+        const {clipboard,nativeImage}=require('electron');
+        const image=op==='bitmap'?nativeImage.createFromBuffer(checkedPNG(payload.bytes)):clipboard.readImage();
+        if(image.isEmpty())throw Error('剪贴板中没有可导入的图片、音频或视频');
+        const {width,height}=image.getSize();
+        if(width*height>40000000)throw Error('图片尺寸过大');
+        return {ok:true,data:await storePNG(checkedPNG(image.toPNG()),payload.collection,'粘贴图片-'+Date.now()+'.png')};
+      }
+      return {ok:true,data:await library(op,payload)};
+    }
     catch(e){ return {ok:false,error:e.message}; }
   });
 
   ipcMain.handle('assets:add', async (_event, payload = {}) => {
     const paths = Array.isArray(payload.paths) ? payload.paths.slice(0, 120) : [];
+    if(payload.kind==='image' && (paths.length+(Number(payload.counts?.image)||0)>10 || !paths.every(imageHeader)))
+      return {ok:false,error:'图片工坊只支持有效图片，最多 10 张'};
     const result = await assetStore.addFiles(paths, payload.counts || {});
     return { ok: true, ...result };
   });
 
-  ipcMain.handle('draft:load', async () => ({ ok: true, draft: readStudioDraft() }));
+  ipcMain.handle('draft:load', async (_event, kind) => ({ ok: true, draft: readStudioDraft(kind) }));
   ipcMain.handle('draft:save', async (_event, payload = {}) => {
     try {
       writeStudioDraft(payload);
@@ -592,7 +654,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('jobs:list', async () => ({ ok: true, jobs: jobStore.list(), history: jobStore.data.history }));
+  ipcMain.handle('jobs:list', async () => ({ ok: true, jobs: jobStore.list(), history: jobStore.data.history, imageHistory:jobStore.data.imageHistory }));
   ipcMain.handle('history:action', (_event, data) => {
     try { return {ok:true,...jobStore.changeHistory(data)}; }
     catch (error) { return {ok:false,error:error.message}; }
@@ -606,10 +668,19 @@ function registerIpc() {
     for (const id of assetIds) {
       const asset = assetStore.publicAssetById(String(id));
       if (!asset) return { ok: false, error: '参考素材不存在，请重新添加后再试' };
+      // Upload the frozen clip; recall always uses the original plus its edit settings.
+      const source=assetStore.data.assets[id].sourceEdit;
+      if(source){
+        const original=assetStore.publicAssetById(source.id);
+        if(original)asset.editSource={...original,cut:source.cut};
+      }
       assets.push(asset);
     }
     const counts = { image: 0, video: 0, audio: 0 };
     for (const asset of assets) counts[asset.type] = (counts[asset.type] || 0) + 1;
+    const image = payload.params?.kind === 'image';
+    if(image && (assets.length>10 || assets.some(a=>a.type!=='image'||!imageHeader(assetStore.pathFor(a.id))) || assets.length!==(payload.assets?.length||0)))
+      return {ok:false,error:'图片工坊只支持图片参考，最多 10 张'};
     if (counts.image > 20 || counts.video > 5 || counts.audio > 5) {
       return { ok: false, error: '参考素材超过数量上限（20 图 / 5 视频 / 5 音频）' };
     }
@@ -624,8 +695,8 @@ function registerIpc() {
     }
     const pool = store.list();
     const duration = Number(payload.params.duration) || 30;
-    const candidates = pool.accounts.filter(a => a.hasPassword !== false && !a.manualQuotaBlocked && !(a.quotaBlockedUntil > Date.now()) &&
-      (!a.modelLimited || duration <= 10));
+    const candidates = pool.accounts.filter(a => a.hasPassword !== false && !a.manualQuotaBlocked && a.manualMark?.level!=='severe' && !((image?a.imageQuotaBlockedUntil:a.quotaBlockedUntil) > Date.now()) &&
+      (image || !a.modelLimited || duration <= 10));
     const eligible = pool.settings.autoLogin === false
       ? (await Promise.all(candidates.map(a => hasMuseSession(a.id)))).filter(Boolean).length
       : candidates.length;
@@ -638,7 +709,7 @@ function registerIpc() {
       requestId:payload.requestId, requestHash:payload.requestHash,
       ...(payload.agent && require('./lib/agent-registry').label(payload.agent.name) &&
         /^[a-f0-9]{10}$/.test(payload.agent.tag) ? {agent:{name:payload.agent.name,tag:payload.agent.tag}} : {}),
-      exportSettings: videoSave.load(dataDir()),
+      exportSettings: videoSave.load(dataDir(),payload.params.kind),
       promptOriginal,
       promptTokens: sanitizePromptTokens(payload.promptTokens),
       params: payload.params,
@@ -664,9 +735,10 @@ function registerIpc() {
     const id = String(payload.id || '');
     const existing = jobStore.get(id);
     if (!existing) return { ok: false, error: '任务不存在' };
+    if(existing.stage==='abandoned')return {ok:false,error:'已放弃本地取回'};
     if (payload.autoRetry) {
       if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
-          store.getSettings().autoMode !== true) return {ok:false};
+          store.getSettings()[existing.params?.kind==='image'?'imageAutoMode':'autoMode'] !== true) return {ok:false};
       const job = jobStore.reserveAutoRetry(id, payload.autoRetry);
       return {ok:!!job, job};
     }
@@ -682,9 +754,9 @@ function registerIpc() {
       patch.traceText = payload.traceText.slice(0, 800);
       patch.traceStage = String(payload.traceStage || patch.stage || 'event').slice(0, 40);
     }
-    if (existing.status === 'pending_download') {
+    if (existing.status === 'pending_download'||(existing.status==='succeeded'&&payload.retrieving&&previewOnly(existing))) {
       if (!payload.retrieving || patch.status !== 'running' || patch.accountId !== existing.accountId) {
-        return { ok: false, error: '只能使用原账号取回视频' };
+        return { ok: false, error: '只能使用原账号取回成品' };
       }
       patch.retrieving = true;
       patch.autoRetrieve = false;
@@ -700,6 +772,12 @@ function registerIpc() {
     if (!existing) return { ok: false, error: '任务不存在' };
     if (['succeeded', 'failed', 'canceled', 'pending_download'].includes(existing.status)) {
       return { ok: true, job: existing, alreadyFinished: true, accountId: existing.accountId || null };
+    }
+    // A failed upgrade leaves the previously verified preview and its export intact.
+    if(existing.retrieving&&previewOnly(existing)){
+      const message='高清原图暂不可用，已保留旧预览，可再次取原图';
+      const job=jobStore.update(id,{status:'succeeded',stage:'done',retrieving:false,message,traceText:message,traceStage:'preview'});
+      return {ok:true,job,previewKept:true};
     }
     const outputs = (Array.isArray(payload.outputs) ? payload.outputs : [])
       .map((output) => {
@@ -724,20 +802,22 @@ function registerIpc() {
     const status = pending ? 'pending_download'
       : payload.status === 'canceled' ? 'canceled'
       : payload.status === 'succeeded' ? 'succeeded' : 'failed';
-    const unconfirmed = pending && !outputs.length && !!payload.unconfirmed;
+    const seenPreview=existing.params.kind==='image'&&(existing.imagePreview||existing.sawPreview);
+    const unconfirmed = pending && !outputs.length && !seenPreview && !!payload.unconfirmed;
     const isQuota = status === 'failed' && !!payload.quotaError;
     const error = status === 'failed' ? String(payload.error || '任务失败').slice(0, 2000) : '';
     const accountId = existing.accountId || payload.accountId || null;
-    const defaultMessage = pending ? '检测到视频卡片，尚未保存到本地，可重新取回。'
+    const defaultMessage = existing.params.kind==='image' ? (pending?'图片尚未保存，可重新取回':status==='succeeded'?'已生成图片':error||'任务已取消') : pending ? '检测到视频卡片，尚未保存到本地，可重新取回。'
       : status === 'succeeded'
         ? (outputs.length < existing.params.count ? `部分完成：${outputs.length}/${existing.params.count} 个视频` : `已生成 ${outputs.length} 个视频`)
         : (status === 'canceled' ? '任务已取消' : error);
-    const message = String(payload.message || defaultMessage).slice(0, 500);
+    const message=pending&&seenPreview?(existing.imagePreview?'原图暂未取回，本地预览已保留。可继续取原图。':'曾检测到预览，旧版未保存文件。可重新取回，不会重新生成。'):
+      String(payload.message || defaultMessage).slice(0, 500);
     jobStore.update(id, {
       status,
       retrieving: false,
       retrySkipped: payload.retrySkipped === true && !!existing.autoRetryOf,
-      autoRetrieve: pending && payload.autoRetrieve === true && store.getSettings().autoMode === true &&
+      autoRetrieve: pending && payload.autoRetrieve === true && store.getSettings()[existing.params?.kind==='image'?'imageAutoMode':'autoMode'] === true &&
         !existing.retrieving && !existing.autoRetrieveUsed && !existing.turnIsolated && !!existing.marker && !!existing.accountId,
       stage: isQuota ? 'quota' : unconfirmed ? 'unconfirmed' : status === 'succeeded' ? 'done' : (status === 'failed' ? 'error' : status),
       message,
@@ -747,17 +827,17 @@ function registerIpc() {
       quotaError: isQuota,
       modelLimited: !!payload.modelLimited || !!(existing.retrieving && existing.modelLimited),
       traceText: isQuota || (confirmedFailure && error.startsWith('生成失败：')) ? error : pending ? message : status === 'succeeded'
-        ? `${existing.retrieving ? '重新取回完成' : '任务完成'}，已保存 ${outputs.length} 个视频`
+        ? `${existing.retrieving ? '重新取回完成' : '任务完成'}，已保存 ${outputs.length} ${existing.params.kind==='image'?'张图片':'个视频'}`
         : (status === 'canceled' ? '任务已取消' : `任务失败：${error}`),
       traceStage: isQuota ? 'quota' : unconfirmed ? 'unconfirmed' : status,
     });
 
     let quotaBlockedUntil = 0;
     if (accountId && isQuota) {
-      const blocked = store.markVideoQuotaBlocked(accountId);
+      const blocked = store.markVideoQuotaBlocked(accountId,undefined,existing.params?.kind);
       quotaBlockedUntil = blocked ? blocked.quotaBlockedUntil : 0;
     }
-    if (accountId && payload.modelLimited) {
+    if (accountId && payload.modelLimited && existing.params.kind!=='image') {
       store.markModelLimited(accountId);
     }
     const job = jobStore.get(id);
@@ -765,6 +845,12 @@ function registerIpc() {
     catch (err) { dbg('duration history save failed',err.message); }
     const durationWarning = store.data.accounts.find(a=>a.id === accountId)?.durationWarning || null;
     return { ok: true, job, accountId, quotaBlockedUntil, durationWarning };
+  });
+
+  ipcMain.handle('jobs:abandon',(event,id)=>{
+    if(event.sender!==mainWindow?.webContents||event.senderFrame!==event.sender.mainFrame)return {ok:false};
+    const job=jobStore.abandon(String(id||''));
+    return job?{ok:true,job}:{ok:false,error:'任务状态已变，仅可放弃待确认或待取回的任务'};
   });
 
   ipcMain.handle('jobs:cancel', async (_event, id) => {
@@ -785,19 +871,50 @@ function registerIpc() {
     return { ok: true, job };
   });
 
+  // Preview is never an output: it does not fulfill count, export, or
+  // participate in duplicate suppression for a later original.
+  ipcMain.handle('outputs:keep-preview', (event,p={})=>{
+    if(event.sender!==mainWindow?.webContents || event.senderFrame!==event.sender.mainFrame)return {ok:false};
+    const job=jobStore.get(p.jobId);
+    if(!job || job.status!=='running'||job.params.kind!=='image'||job.accountId!==p.accountId||
+       job.marker!==p.marker||job.outputs?.length||!ArrayBuffer.isView(p.bytes)||p.bytes.byteLength>8388608)return {ok:false};
+    const file=resolveGenerationFile(job.id,'preview.png');
+    if(!file)return {ok:false};
+    const buf=Buffer.from(p.bytes.buffer,p.bytes.byteOffset,p.bytes.byteLength);
+    if(buf.length<24||buf.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||
+      Math.max(buf.readUInt32BE(16),buf.readUInt32BE(20))>4096)return {ok:false};
+    const hash=crypto.createHash('sha256').update(buf).digest('hex');
+    if(hash!==p.sha256 || AVATAR_DIGESTS.has(hash)||job.assets?.some(a=>a.sha256===hash))return {ok:false};
+    const {width,height}=require('electron').nativeImage.createFromBuffer(buf).getSize();
+    if(width!==p.width||height!==p.height||Math.min(width,height)<128)return {ok:false};
+    if(job.imagePreview&&fs.existsSync(file))return {ok:true,preview:job.imagePreview};
+    const tmp=file+'.'+crypto.randomUUID()+'.part';
+    try{
+      fs.mkdirSync(path.dirname(file),{recursive:true});
+      fs.writeFileSync(tmp,buf,{flag:'wx'});
+      fs.renameSync(tmp,file);
+      const preview={file:'preview.png',url:'muse-media://output/'+job.id+'/preview.png',width,height,size:buf.length,sha256:hash};
+      jobStore.update(job.id,{imagePreview:preview,sawPreview:true,traceStage:'preview',traceText:'已单独保存预览 '+width+'×'+height+'，等待原图'});
+      return {ok:true,preview};
+    }finally{try{fs.unlinkSync(tmp);}catch{}}
+  });
+
   ipcMain.handle('outputs:begin', async (_event, payload = {}) => {
     const jobId = String(payload.jobId || '');
     const job = jobStore.get(jobId);
     if (!job) return { ok: false, error: '任务不存在' };
     const index = Math.max(1, Math.min(20, Math.floor(Number(payload.index) || 1)));
-    if (job.retrieving && job.outputs?.some((output) => output.index === index)) {
-      return { ok: false, error: '该视频已保存，跳过重复取回' };
+    const upgrade=job.retrieving&&previewOnly(job);
+    if (job.retrieving && !upgrade && job.outputs?.some((output) => output.index === index)) {
+      return { ok: false, error: '该成品已保存，跳过重复取回' };
     }
+    const image = job.params.kind==='image';
+    if (image && (index!==1 || !(payload.size>0 && payload.size<=64*1024*1024))) return {ok:false,error:'图片大小或序号无效'};
     const originalName = path.basename(String(payload.fileName || `video-${index}.mp4`));
     let ext = path.extname(originalName).toLowerCase();
     if (!VIDEO_EXTS.has(ext)) ext = '.mp4';
     const replaced = job.excludedOutputs?.some((output) => output.index === index);
-    const fileName = `video-${index}${replaced ? '-verified' : ''}${ext}`;
+    const fileName = image ? (upgrade?"image-1-hd.png":"image-1.png") : `video-${index}${replaced ? '-verified' : ''}${ext}`;
     const dir = path.join(generationsDir(), jobId);
     try {
       fs.mkdirSync(dir, { recursive: true });
@@ -807,7 +924,7 @@ function registerIpc() {
       const fd = fs.openSync(staging, 'wx');
       pendingOutputs.set(token, {
         fd,
-        filePath: staging,
+        filePath: staging, image, upgrade,
         destination: filePath,
         sha256: String(payload.sha256 || ''),
         digest: crypto.createHash('sha256'),
@@ -823,23 +940,24 @@ function registerIpc() {
       });
       return { ok: true, token, fileName };
     } catch (err) {
-      return { ok: false, error: `无法创建视频文件：${err && err.message ? err.message : err}` };
+      return { ok: false, error: `无法创建成品文件：${err && err.message ? err.message : err}` };
     }
   });
 
   ipcMain.handle('outputs:append', async (_event, payload = {}) => {
     const item = pendingOutputs.get(String(payload.token || ''));
-    if (!item) return { ok: false, error: '视频写入会话已失效' };
+    if (!item) return { ok: false, error: '成品写入会话已失效' };
     try {
       const chunk = Buffer.from(String(payload.data || ''), 'base64');
       if (!chunk.length) return { ok: true };
+      if (item.image && item.bytes+chunk.length>item.expectedSize) throw Error("图片数据超过预期长度");
       const written = fs.writeSync(item.fd, chunk, 0, chunk.length, null);
-      if (written !== chunk.length) throw new Error('视频写入不完整');
+      if (written !== chunk.length) throw new Error('成品写入不完整');
       item.digest.update(chunk);
       item.bytes += written;
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: `写入视频失败：${err && err.message ? err.message : err}` };
+      return { ok: false, error: `写入成品失败：${err && err.message ? err.message : err}` };
     }
   });
 
@@ -856,25 +974,43 @@ function registerIpc() {
   ipcMain.handle('outputs:finish', async (_event, payload = {}) => {
     const token = String(payload.token || '');
     const item = pendingOutputs.get(token);
-    if (!item) return { ok: false, error: '视频写入会话已失效' };
+    if (!item) return { ok: false, error: '成品写入会话已失效' };
     pendingOutputs.delete(token);
     try { fs.closeSync(item.fd); } catch {}
     let size = item.bytes;
     try { size = fs.statSync(item.filePath).size; } catch {}
     if (!size || item.digest.digest('hex') !== item.sha256 || (item.expectedSize && size !== item.expectedSize)) {
       try { fs.unlinkSync(item.filePath); } catch {}
-      return { ok: false, error: '视频未完整写入，请重新取回' };
+      return { ok: false, error: '成品未完整写入，请重新取回' };
     }
     const current = jobStore.get(item.jobId);
     if (!current || current.status !== 'running' || !/^[0-9a-f]{64}$/.test(item.sha256) ||
         AVATAR_DIGESTS.has(item.sha256) || current.assets?.some((a) => a.sha256 === item.sha256) ||
-        current.outputs?.some((o) => o.sha256 === item.sha256 || o.index === item.index)) {
+        (item.upgrade&&(!previewOnly(current)||!current.retrieving)) ||
+        current.outputs?.some((o) => o.sha256 === item.sha256 || (!item.upgrade&&o.index === item.index))) {
       try { fs.unlinkSync(item.filePath); } catch {}
-      return { ok: false, error: '任务已结束或视频重复' };
+      return { ok: false, error: '任务已结束或成品重复' };
+    }
+    if(item.image){
+      try {
+        const data=fs.readFileSync(item.filePath);
+        if (data.length<24 || data.subarray(0,8).toString('hex')!=='89504e470d0a1a0a' ||
+            data.readUInt32BE(16)*data.readUInt32BE(20)>40000000) throw Error();
+        const {width,height}=require('electron').nativeImage.createFromBuffer(data).getSize();
+        if (Math.min(width,height)<128 || width!==item.width || height!==item.height ||
+            Math.max(width,height)<=512 || width===498 || height===498) throw Error();
+        if(item.upgrade){
+          const old=current.outputs[0];
+          if(width*height<=old.width*old.height||Math.abs((width/height)/(old.width/old.height)-1)>.035)throw Error();
+        }
+      } catch {
+        try {fs.unlinkSync(item.filePath);} catch {}
+        return {ok:false,error:'图片内容或尺寸无效'};
+      }
     }
     try { fs.renameSync(item.filePath, item.destination); } catch (error) {
       try { fs.unlinkSync(item.filePath); } catch {}
-      return { ok: false, error: '无法保存视频：' + error.message };
+      return { ok: false, error: '无法保存成品：' + error.message };
     }
     const output = sanitizeJobOutput(item.jobId, {
       sha256: item.sha256,
@@ -886,10 +1022,10 @@ function registerIpc() {
       duration: item.duration,
       sourceName: item.sourceName,
     });
-    if (!output) return { ok: false, error: '视频文件保存失败' };
+    if (!output) return { ok: false, error: '成品文件保存失败' };
     jobStore.update(item.jobId, {
-      outputs: [...(current.outputs || []), output],
-      traceStage: 'saved', traceText: `已校验并保存第 ${output.index} 个视频，${output.width}×${output.height}，${output.duration.toFixed(2)} 秒`,
+      outputs: item.upgrade?[output]:[...(current.outputs || []), output],
+      traceStage: 'saved', traceText: item.image ? `已校验并保存图片，${output.width}×${output.height}` : `已校验并保存第 ${output.index} 个视频，${output.width}×${output.height}，${output.duration.toFixed(2)} 秒`,
     });
     if (current.exportSettings?.directory) {
       let exported;
@@ -916,22 +1052,58 @@ function registerIpc() {
     const saved = job?.outputs?.find(o => o.file === payload.file);
     const file = saved?.exportPath && fs.existsSync(saved.exportPath) ? saved.exportPath
       : resolveGenerationFile(String(payload.jobId || ''), String(payload.file || ''));
-    if (!file || !fs.existsSync(file)) return { ok: false, error: '视频文件不存在' };
+    if (!file || !fs.existsSync(file)) return { ok: false, error: '成品文件不存在' };
     try { shell.showItemInFolder(file); return { ok: true }; } catch (err) {
       return { ok: false, error: err && err.message ? err.message : '无法打开文件夹' };
     }
   });
 
+  ipcMain.handle('outputs:save-frame', async (event, bytes, seconds, destination='local') => {
+    if (!mainWindow || event.sender!==mainWindow.webContents || event.senderFrame!==event.sender.mainFrame)
+      return {ok:false,error:'窗口不可用'};
+    const stamp=Number.isFinite(seconds)?Math.max(0,seconds).toFixed(3):'0';
+    let temp;
+    try {
+      const png=checkedPNG(bytes);
+      if(destination==='copy'){
+        const {clipboard,nativeImage}=require('electron');
+        const image=nativeImage.createFromBuffer(png);
+        if(image.isEmpty())throw Error('无法读取截帧');
+        clipboard.writeImage(image);
+        return {ok:true};
+      }
+      if(destination==='library'){
+        const data=await storePNG(png,null,`截帧-${stamp}s.png`);
+        if(!data.accepted.length)throw Error(data.rejected[0]?.reason||'截帧入库失败');
+        return {ok:true,folder:data.folder};
+      }
+      if(destination!=='local')throw Error('未知截帧操作');
+      const {filePath,canceled}=await dialog.showSaveDialog(mainWindow,{
+        title:'保存当前帧', defaultPath:path.join(app.getPath('pictures'),`截帧-${stamp}s.png`),
+        filters:[{name:'PNG 图片',extensions:['png']}]
+      });
+      if (canceled || !filePath) return {ok:false,canceled:true};
+      if (path.extname(filePath).toLowerCase()!=='.png')return {ok:false,error:'请使用 .png 扩展名'};
+      temp=path.join(path.dirname(filePath),'.'+crypto.randomUUID()+'.part');
+      await fs.promises.writeFile(temp,png,{flag:'wx'});
+      await fs.promises.rename(temp,filePath);
+      return {ok:true};
+    } catch(err) {
+      if (temp) await fs.promises.unlink(temp).catch(()=>{});
+      return {ok:false,error:'截帧保存失败：'+err.message};
+    }
+  });
+
   ipcMain.handle('outputs:save-as', async (_event, payload = {}) => {
     const file = resolveGenerationFile(String(payload.jobId || ''), String(payload.file || ''));
-    if (!file || !fs.existsSync(file)) return { ok: false, error: '视频文件不存在' };
+    if (!file || !fs.existsSync(file)) return { ok: false, error: '成品文件不存在' };
     if (!mainWindow) return { ok: false, error: '窗口不可用' };
     const defaultName = path.basename(String(payload.defaultName || path.basename(file))).replace(/[<>:"/\\|?*]/g, '_');
     const result = await dialog.showSaveDialog(mainWindow, {
-      title: '保存视频',
+      title: file.endsWith('.png')?'保存图片':'保存视频',
       defaultPath: path.join(app.getPath('downloads'), defaultName || path.basename(file)),
       filters: [
-        { name: '视频', extensions: ['mp4', 'webm', 'mov'] },
+        file.endsWith('.png')?{name:'图片',extensions:['png']}:{ name: '视频', extensions: ['mp4', 'webm', 'mov'] },
         { name: '所有文件', extensions: ['*'] },
       ],
     });
@@ -1059,6 +1231,21 @@ app.on('web-contents-created', (_event, contents) => {
     // Chromium can throttle their timers / Page Visibility state, which stalls
     // Muse's attachment upload while the task is still running.
     contents.setBackgroundThrottling(false);
+    // Warm the real guest surface during SPA startup, including the period
+    // before the first workspace status. No focus change or page interaction.
+    let paint;
+    const stop=()=>clearInterval(paint);
+    contents.on('dom-ready',()=>{
+      stop();
+      if(!/^https:\/\/(?:www\.)?muse\.ai\//i.test(contents.getURL()))return;
+      let left=12;
+      const draw=()=>{
+        if(contents.isDestroyed()||--left<=0)return stop();
+        contents.invalidate();
+      };
+      paint=setInterval(draw,2200);draw();
+    });
+    contents.once('destroyed',stop);
     attachDebugConsole(contents, 'guest-console');
     manualDownloads.attach(contents);
   }

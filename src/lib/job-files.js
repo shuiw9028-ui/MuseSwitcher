@@ -28,6 +28,7 @@ function changeHistory(store, {action,collection,name,ids} = {}) {
   const history = {activeId:previous.activeId,files:previous.files.map(f=>({...f}))};
   const file = history.files.find(f=>f.id===collection);
   const moved = new Map();
+  let destination=file?.id;
   if (action !== 'create' && !file) throw new Error('找不到记录文件');
   if (action === 'create' || action === 'rename') {
     let label = clean(name);
@@ -44,6 +45,24 @@ function changeHistory(store, {action,collection,name,ids} = {}) {
     } else file.name = label;
   } else if (action === 'select') {
     history.activeId = file.id;
+  } else if (action === 'order') {
+    const from=history.files.indexOf(file);
+    const anchor=history.files.find(f=>f.id===ids?.[0]);
+    if(!anchor||anchor===file||!['before','after'].includes(ids?.[1]))throw Error('文件顺序已变化，请重试');
+    history.files.splice(from,1);
+    history.files.splice(history.files.indexOf(anchor)+Number(ids[1]==='after'),0,file);
+  } else if(action==='dissolve'){
+    const remaining=history.files.filter(f=>f!==file);
+    if(!remaining.length){
+      if(ids?.[0])throw Error('目标文件已变化');
+      remaining.push({id:'h-'+randomUUID(),name:'未命名文件'});
+    }else if(!remaining.some(f=>f.id===ids?.[0]))throw Error('目标文件已变化');
+    destination=ids?.[0]||remaining[0].id;
+    for(const j of data.jobs)if(j.historyId===file.id){
+      moved.set(j,j.historyId);j.historyId=destination;
+    }
+    history.files=remaining;
+    if(history.activeId===file.id)history.activeId=destination;
   } else if (action === 'remove') {
     if (history.files.length===1 || data.jobs.some(j=>j.historyId===file.id)) throw new Error('仅可删除空文件，且至少保留一个文件');
     history.files = history.files.filter(f=>f!==file);
@@ -65,6 +84,6 @@ function changeHistory(store, {action,collection,name,ids} = {}) {
     for (const [j,old] of moved) j.historyId = old;
     throw e;
   }
-  return {history,moved:Array.from(moved.keys(),j=>j.id),destination:file?.id};
+  return {history,moved:Array.from(moved.keys(),j=>j.id),destination};
 }
 module.exports = {fallback,restoreHistory,changeHistory};

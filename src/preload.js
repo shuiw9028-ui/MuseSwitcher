@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('museApp', {
     });
     ipcRenderer.send('agent:ready');
   },
+  setManualMark: (id, mark) => ipcRenderer.invoke('accounts:mark',id,mark),
   setManualQuota: (id, blocked) => ipcRenderer.invoke('accounts:quota',id,blocked),
   listAccounts: () => ipcRenderer.invoke('accounts:list'),
   importAccounts: (text) => ipcRenderer.invoke('accounts:import', text),
@@ -40,17 +41,20 @@ contextBridge.exposeInMainWorld('museApp', {
     try { return webUtils.getPathForFile(file) || ''; } catch { return ''; }
   },
   library: (op,payload={}) => ipcRenderer.invoke('library:action',op,payload),
-  addAssets: (paths, counts) => ipcRenderer.invoke('assets:add', { paths, counts }),
-  loadDraft: () => ipcRenderer.invoke('draft:load'),
+  addAssets: (paths, counts, kind) => ipcRenderer.invoke('assets:add', { paths, counts, kind }),
+  loadDraft: kind => ipcRenderer.invoke('draft:load',kind),
   saveDraft: (payload) => ipcRenderer.invoke('draft:save', payload),
   listJobs: () => ipcRenderer.invoke('jobs:list'),
   historyAction: input => ipcRenderer.invoke('history:action',input),
   createJob: (payload) => ipcRenderer.invoke('jobs:create', payload),
   updateJob: (payload) => ipcRenderer.invoke('jobs:update', payload),
   finishJob: (payload) => ipcRenderer.invoke('jobs:finish', payload),
+  abandonJob: id => ipcRenderer.invoke('jobs:abandon',id),
   cancelJob: (id) => ipcRenderer.invoke('jobs:cancel', id),
   retryJob: (id) => ipcRenderer.invoke('jobs:retry', id),
   deleteJobs: (ids) => ipcRenderer.invoke('jobs:delete', ids),
+  saveRoomFile: file => ipcRenderer.invoke('room:save',file),
+  keepPreview: payload => ipcRenderer.invoke('outputs:keep-preview',payload),
   beginOutput: (payload) => ipcRenderer.invoke('outputs:begin', payload),
   appendOutput: (payload) => ipcRenderer.invoke('outputs:append', payload),
   finishOutput: (payload) => ipcRenderer.invoke('outputs:finish', payload),
@@ -58,6 +62,7 @@ contextBridge.exposeInMainWorld('museApp', {
   activateJobPage: (payload) => ipcRenderer.invoke('worker:activate-page', payload),
   uploadWorkerFiles: (payload) => ipcRenderer.invoke('worker:upload-files', payload),
   revealOutput: (payload) => ipcRenderer.invoke('outputs:reveal', payload),
+  saveFrame: (bytes,time,to) => ipcRenderer.invoke('outputs:save-frame', bytes, time, to),
   saveOutputAs: (payload) => ipcRenderer.invoke('outputs:save-as', payload),
   window: {
     minimize: () => ipcRenderer.invoke('window:minimize'),

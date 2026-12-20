@@ -1,8 +1,8 @@
 {
   "name": "muse-switcher",
   "productName": "Muse 切号台",
-  "version": "1.2.13",
-  "description": "Muse 多账号切号与账号池视频工坊：单窗口内嵌网页、独立会话、自动登录、号池调度、素材引用、任务溯源与历史回填。",
+  "version": "1.4.6",
+  "description": "Muse 多账号切号与图片与视频双工坊：单窗口内嵌网页、独立会话、自动登录、号池调度、素材引用、任务溯源与历史回填。",
   "main": "src/main.js",
   "author": "Muse Switcher",
   "license": "MIT",
@@ -10,6 +10,11 @@
   "scripts": {
     "start": "electron .",
     "test": "node tests/unit.test.js",
+    "test:room-anchors": "electron tests/room-anchors.electron.js",
+    "test:room-follow": "electron tests/room-follow.electron.js",
+    "test:workshop-sync": "electron tests/workshop-sync.electron.js",
+    "test:rooms": "electron tests/rooms.electron.js",
+    "test:media": "electron tests/media.electron.js",
     "test:retrieval": "electron tests/retrieval.electron.js",
     "build:cli": "node scripts/build-cli.js",
     "test:cli": "node --test tests/cli.test.js",

@@ -34,6 +34,11 @@ const CLICKABLE_SELECTOR = [
 
 function send(channel, payload) {
   try {
+    if(video.image && channel.startsWith('guest:video-') && payload){
+      for(const key of ['message','text','detail','error']){
+        if(typeof payload[key]==='string')payload[key]=payload[key].replaceAll('视频','图片').replaceAll('成片','图片').replaceAll('出片','出图').replaceAll('片源','图源');
+      }
+    }
     ipcRenderer.sendToHost(channel, payload);
   } catch {}
 }
@@ -390,6 +395,14 @@ function loginMarkersPresent() {
   return !!(findEmailInput() || findPasswordInput() || otpFields() || findPasswordOption() || findTryAnotherWay() || appMarkersPresent());
 }
 
+function emptyMuseShell(){
+  return roomOrigin()&&document.readyState==='complete'&&!roomNative&&!roomAction&&
+    !document.querySelector('textarea,input,iframe,[contenteditable],[role=textbox],[role=dialog],dialog,'+USER_TURN+','+REPLY)&&
+    !document.body.innerText.trim();
+}
+ipcRenderer.on('host:check-empty-shell',()=>{
+  if(!chatWatch&&emptyMuseShell())location.reload();
+});
 function publishMode(force = false) {
   const mode = modeNow();
   if (mode === 'app') dismissShoppingGuide();
@@ -399,7 +412,8 @@ function publishMode(force = false) {
   state.lastUrl = url;
   state.lastTitle = document.title;
   dbg('mode', mode, url);
-  send('guest:mode', { mode, url, title: document.title });
+  send('guest:mode', { mode, url, title: document.title,
+    emptyShell:mode==='other'&&document.readyState==='complete'&&emptyMuseShell() });
 }
 
 function findError() {
@@ -886,15 +900,16 @@ function readVideoFeedback(raw, endMarker) {
     sentences.find(s=>/你已达到每周视频生成数量上限|过去7天视频生成额度已达上限/.test(s.replace(/\s+/g,'')) && !QUOTA_NEGATED.test(s));
   const quota = status === '额度不足' || !!quotaLine || (status === '生成失败' && low(reason));
   const failedLine = sentences.slice().reverse().find(s => VIDEO_ERROR_RE.test(s) && !/并非生成失败|不是生成失败|未发生生成失败/.test(s));
-  // A "failed" bubble can describe the model's inability to check a result,
-  // not a failed render. Match within the owned reply, never in the prompt.
+  // The status of the current turn wins over uncertainty in its explanation.
+  // Only a non-terminal update may authorize a read-only status check.
   const unclear = /(?:返回)?结果(?:暂时|暂|仍|尚)?(?:无法确认|不能确认|未能确认|不确定)|(?:暂时|暂|仍|尚)?(?:无法|未能)确认(?:视频)?(?:生成)?结果/;
   const ambiguousLine = !receipt || status==='生成中' ? sentences.find(s=>
-    /^(?:已提交|视频模型|服务端返回|视频生成结果|生成结果)/.test(s) && unclear.test(s.replace(/\s/g,''))) : '';
-  const outcome = status==='生成失败' ? reason : ambiguousLine || '';
-  const resultUnknown = !quota && unclear.test(outcome.replace(/\s/g,'')) &&
+    /^(?:已提交|视频已提交|视频模型|服务端返回|视频生成结果|生成结果)/.test(s) && unclear.test(s.replace(/\s/g,''))) : '';
+  const explicitFailure = status === '生成失败' && !quota;
+  const outcome = (!status || status==='生成中') && unclear.test(reason.replace(/\s/g,'')) ? reason : ambiguousLine || '';
+  const resultUnknown = !quota && !explicitFailure && !!outcome &&
     !/(?:未产出视频|未生成视频|未出片|安全检查|审核拦截|政策拒绝|已明确失败|确认未生成)/.test(outcome);
-  const explicitFailure = status === '生成失败' && !quota && !resultUnknown;
+  const lateCheck=explicitFailure && unclear.test(reason.replace(/\s/g,''));
   const failure = !resultUnknown && (explicitFailure || !!failedLine);
   let message = '';
   if (quota) {
@@ -911,10 +926,10 @@ function readVideoFeedback(raw, endMarker) {
   const after = plain.join(' ');
   // Only explicit, complete failure receipts can authorize a new attempt.
   // Never infer retry permission from timeouts, a substring or a shortened log.
-  const retryable = explicitFailure && !conflictingReceipt && !plain.length &&
+  const retryable = explicitFailure && !lateCheck && !conflictingReceipt && !plain.length &&
     !/安全|审核|拦截|政策|限制|违规|额度|已完成|风控|禁止|敏感|不支持|拒绝|超时|未送达|仍在发送|已生成|【最高指令|【提交正文/.test(text) &&
     /^(?:(?:视频工具)?完整性检查(?:未通过|失败)|(?:视频生成|视频|生成)?(?:工具|服务|系统|服务器)(?:暂时不可用|繁忙|内部错误|临时故障))(?:[，,](?:未产出视频|未生成视频|未出片))?[。.!！]?$/.test(reason.replace(/\s+/g,''));
-  return {after,quota,failure,explicitFailure,resultUnknown,retryable,message,
+  return {after,quota,failure,explicitFailure,resultUnknown,lateCheck,retryable,message,
     started:!quota && !failure && (status === '生成中' || VIDEO_STARTED_RE.test(after)),
     finished:!quota && !failure && (status === '已完成' || VIDEO_FINAL_RE.test(after)),
     limited:!resultUnknown && !/(?:安全检查|完整性检查)/.test(reason+' '+after) &&
@@ -988,7 +1003,7 @@ const NON_RESULT_UI = [
 ].join(',');
 const ASSISTANT = '[data-message-role="assistant"],[data-message-author-role="assistant"],[data-author="assistant"],[data-role="assistant"]';
 const REPLY = ASSISTANT + ',.hatch-chat-groupable-bubble';
-const OVERLAY = 'dialog,[role="dialog"],[aria-modal="true"],[data-testid*="media-viewer"],[data-testid*="video-viewer"],[data-testid*="lightbox" i],[data-hatch-media-viewer]';
+const OVERLAY = 'dialog,[role="dialog"],[aria-modal="true"],[data-testid*="media-viewer"],[data-testid*="video-viewer"],[data-testid*="image-viewer"],[data-testid*="lightbox" i],[data-hatch-media-viewer],[data-hatch-image-viewer]';
 
 // New profiles may receive an unrelated scheduled-task tutorial immediately
 // after Send. Exclude its text, suggested questions and demo media together.
@@ -1009,6 +1024,27 @@ function guideFor(el) {
   if (!media || el.closest(CARD_SELECTOR)) return false;
   const row = parent || media;
   return isGuideBlock(row.previousElementSibling) && !/【任务结果·|视频已生成|生成完成/.test(row.textContent || '');
+}
+
+// Only consider full-size images in the conversation. The turn router below
+// still has to prove ownership and reject user messages, quotes and old turns.
+// Attachments normally identify uploads, except on an explicit assistant row.
+// Keep all other exclusions for the header, profile, editor, quotes and overlays.
+function ignoredPicture(img) {
+  if(img.closest(USER_TURN))return true;
+  if(!img.closest(ASSISTANT))return !!img.closest(NO_READ);
+  return !!img.closest(NO_READ.replace(',[data-hatch-attachment],[data-attachment-id]',''));
+}
+function pictureCards() {
+  return [...document.images].filter(img=>{
+    if(!img.complete || Math.min(img.naturalWidth,img.naturalHeight)<128 ||
+       img.naturalWidth*img.naturalHeight>40000000 ||
+       !img.closest(REPLY+','+MEDIA_SELECTOR+', [data-hatch-image-wrapper]') ||
+       ignoredPicture(img) || img.closest(CARD_SELECTOR+',video,[aria-busy=true],a[href*="/profile"]') ||
+       guideFor(img) || /头像|表情|avatar|emoji|sticker|placeholder|loading/i.test(img.alt||''))return false;
+    const rect=img.getBoundingClientRect();
+    return Math.max(rect.width,rect.height)>=96 && Math.min(rect.width,rect.height)>=40;
+  });
 }
 
 function videoCards() {
@@ -1118,7 +1154,7 @@ function routeReplies({start,prompt,thread,stop,endMarker,follows,guard}) {
   const beforeStop=el=>!stop || (follows(el,stop) && !el.contains(stop));
   const inThread=el=>{
     if(!scope.contains(el) || !follows(start,el) || prompt?.contains(el) ||
-       el.closest(NO_READ+','+USER_TURN) || guideFor(el)) return false;
+       (el.matches('img')?ignoredPicture(el):el.closest(NO_READ+','+USER_TURN)) || guideFor(el)) return false;
     const panel=el.closest(SIDE_PANEL);
     return !panel || panel.contains(start);
   };
@@ -1151,7 +1187,10 @@ function routeReplies({start,prompt,thread,stop,endMarker,follows,guard}) {
   }
   const cards=[];
   const proof=new Map();
-  for(const card of videoCards()) {
+  const images=guard?.params?.kind==='image' || video.image;
+  const key=images&&guard?.params?.previewKey;
+  if(key)guard.previewCandidates=[];
+  for(const card of images?pictureCards():videoCards()) {
     if(!inThread(card)) continue;
     const owner=card.closest(MESSAGE);
     const parent=linkedValue(card,REPLY_TO);
@@ -1162,10 +1201,10 @@ function routeReplies({start,prompt,thread,stop,endMarker,follows,guard}) {
     const preceding=markerRows.findLast(m=>m.row.contains(card) || follows(m.row,card));
     const messageId=linkedValue(card,MESSAGE_ID);
     const messageMatched=messageId && completedMessages.has(messageId);
-    const siblings=owner?.querySelectorAll(CARD_SELECTOR);
-    if(isolated && siblings?.length>1 && !card.matches(LINKED)) continue;
-    const label=card.getAttribute('aria-label') || card.getAttribute('data-file-name') || '';
-    const file=label.match(/(?:^|\s)(m-[a-z0-9]+)\.(?:mp4|mov|webm)(?=$|\s)/i)?.[1];
+    const siblings=owner?.querySelectorAll(images?'img':CARD_SELECTOR);
+    if(!images && isolated && siblings?.length>1 && !card.matches(LINKED)) continue;
+    const label=card.getAttribute('aria-label') || card.getAttribute('data-file-name') || (images?card.alt:'') || '';
+    const file=label.match(/(?:^|\s)(m-[a-z0-9]+)\.(?:mp4|mov|webm|png|jpe?g|webp)(?=$|\s)/i)?.[1];
     // A conflicting parent, job or label is a veto even within the first turn.
     if((parent && parent!==promptId) || (task && taskIds.size && !taskIds.has(task)) ||
        (r && r.id!==id) || (file && file!==id)) continue;
@@ -1176,12 +1215,19 @@ function routeReplies({start,prompt,thread,stop,endMarker,follows,guard}) {
     else if(messageMatched) reason='同一回复编号';
     else if(id && file===id) reason='原件编号';
     else if(!blocked && beforeStop(card) && (!preceding || preceding.id===id)) reason='原消息范围';
+    if(key && card.naturalWidth===key.width && card.naturalHeight===key.height&&
+       (!preceding||preceding.id===id)){
+      // The original preview was verified and saved before another turn was
+      // sent. Only identical bytes can re-establish ownership, not proximity.
+      if(guard.matchedCard===card&&guard.matchedSrc===(card.currentSrc||card.src))reason='本任务已保存预览指纹';
+      else if(guard.previewCandidates.length<8)guard.previewCandidates.push(card);
+    }
     if(!reason) continue;
     cards.push(card);
     proof.set(card,reason);
   }
   // One output was requested. Do not race two contradictory claims to disk.
-  if(isolated && guard?.expected===1 && cards.length>1) {
+  if((isolated||images) && guard?.expected===1 && cards.length>1) {
     const strong=cards.filter(card=>proof.get(card)!=='原消息范围');
     const keep=strong.length===1 ? strong[0] : null;
     for(const card of cards) if(card!==keep) proof.delete(card);
@@ -1369,11 +1415,13 @@ function resultTile(card) {
   return parent;
 }
 
-function cardMediaUrls(card) {
+function cardMediaUrls(card,ranks) {
   if (!card) return [];
   const tile = resultTile(card);
   const urls = new Set();
-  function add(value) {
+  // Source hints control probe order, not the final size comparison.
+  const priority=key=>/original|download|file[_-]?url/i.test(key)?4:/hd|high/i.test(key)?3:0;
+  function add(value,rank=0) {
     if (typeof value !== 'string') return;
     const raw = value.trim();
     if (!raw || raw.startsWith('#')) return;
@@ -1382,20 +1430,21 @@ function cardMediaUrls(card) {
       if (!/^(https?:|blob:|muse-media:)$/.test(url.protocol)) return;
       if (/\.(?:png|jpe?g|gif|webp|avif|svg|html?)$/i.test(url.pathname)) return;
       urls.add(url.href);
+      if(ranks)ranks.set(url.href,Math.max(rank,ranks.get(url.href)||0));
     } catch {}
   }
-  function mediaData(value, depth = 0) {
+  function mediaData(value, depth = 0, rank = 0) {
     if (!value || depth > 4) return;
     if (typeof value === 'string') {
-      if (depth || /^(?:https?:|blob:|muse-media:|\/|\.\.?\/)/i.test(value)) add(value);
+      if (depth || /^(?:https?:|blob:|muse-media:|\/|\.\.?\/)/i.test(value)) add(value,rank);
       else if (/^\s*[\[{]/.test(value)) {
         try { mediaData(JSON.parse(value), 1); } catch {}
       }
     } else if (Array.isArray(value)) {
-      value.slice(0, 10).forEach((v) => mediaData(v, depth + 1));
+      value.slice(0, 10).forEach((v) => mediaData(v, depth + 1,rank));
     } else if (typeof value === 'object') {
-      for (const key of ['videoUrl','video_url','downloadUrl','download_url','url_hd','hd_src','sd_src','playbackUrl','playback_url','playable_url','playableUrl','streamUrl','stream_url','file_url','original_url','playUrl','play_url','mediaUrl','media_url','originalUrl','fileUrl','src','url','video','media','sources','files']) {
-        if (value[key]) mediaData(value[key], depth + 1);
+      for (const key of ['videoUrl','video_url','downloadUrl','download_url','url_hd','hd_src','hdUrl','hd_url','sd_src','playbackUrl','playback_url','playable_url','playableUrl','streamUrl','stream_url','file_url','original_url','playUrl','play_url','mediaUrl','media_url','originalUrl','fileUrl','src','url','video','media','sources','files']) {
+        if (value[key]) mediaData(value[key], depth + 1,Math.max(rank,priority(key)));
       }
     }
   }
@@ -1406,18 +1455,18 @@ function cardMediaUrls(card) {
     add(player.getAttribute('src'));
   }
   for (const source of all('source[src]:not(picture source)')) add(source.getAttribute('src'));
-  for (const el of all('[data-video-url],[data-media-url],[data-src],[data-url],[data-hatch-thread-media],[data-download-url],[data-file-url],[data-play-url],[data-video-src],[data-playback-url],[data-stream-url],[data-original-url]')) {
-    for (const key of ['data-video-url','data-download-url','data-media-url','data-src','data-url','data-file-url','data-play-url','data-video-src','data-playback-url','data-stream-url','data-original-url']) add(el.getAttribute(key));
+  for (const el of all('[data-video-url],[data-media-url],[data-src],[data-url],[data-hatch-thread-media],[data-download-url],[data-file-url],[data-play-url],[data-video-src],[data-playback-url],[data-stream-url],[data-original-url],[data-hd-src],[data-hd-url]')) {
+    for (const key of ['data-video-url','data-download-url','data-media-url','data-src','data-url','data-file-url','data-play-url','data-video-src','data-playback-url','data-stream-url','data-original-url','data-hd-src','data-hd-url']) add(el.getAttribute(key),priority(key));
     mediaData(el.getAttribute('data-hatch-thread-media'));
   }
   const anchor=tile.parentElement?.closest('a[href]');
   if (anchor && anchor.querySelectorAll(CARD_SELECTOR+','+MEDIA_SELECTOR).length===1 &&
       (anchor.hasAttribute('download') || VIDEO_SRC_NAME_RE.test(anchor.href) ||
-       (isVideoFileTile(tile) && /^https:/.test(anchor.href) && anchor.href!==location.href))) add(anchor.href);
+       (isVideoFileTile(tile) && /^https:/.test(anchor.href) && anchor.href!==location.href))) add(anchor.href,anchor.hasAttribute('download')?4:0);
   for (const link of all('a[href]')) {
     const href = link.getAttribute('href');
     if ((isVideoFileTile(tile) && tile.querySelectorAll('a[href]').length===1 &&
-        /^https:/.test(link.href) && href && !href.startsWith('#')) || link.hasAttribute('download') || /^(blob:|muse-media:)|\.(mp4|webm|mov)(?:[?#]|$)|\/(?:video|download|media)(?:\/|\?)/i.test(href)) add(href);
+        /^https:/.test(link.href) && href && !href.startsWith('#')) || link.hasAttribute('download') || /^(blob:|muse-media:)|\.(mp4|webm|mov)(?:[?#]|$)|\/(?:video|download|media)(?:\/|\?)/i.test(href)) add(href,link.hasAttribute('download')||/download/i.test(href)?4:0);
   }
   return [...urls];
 }
@@ -1511,9 +1560,11 @@ async function probeMedia(task, inbox) {
 async function commitMedia(result, card, index, token, inbox) {
   const {jobId}=inbox;
   const {width,height,duration,buffer,sha256,ext}=result;
-  const sourceName=pickOutputName(card).replace(/\.(?:mp4|mov|webm)$/i, '.'+ext);
+  const sourceName=inbox.params?.kind==='image'?inbox.jobId+'-图片.png':pickOutputName(card).replace(/\.(?:mp4|mov|webm)$/i, '.'+ext);
 
-  send('guest:video-progress', {jobId, stage:'downloading', text:`已校验第 ${index} 个视频，正在保存`, detail:'归属依据：'+inbox.proof});
+  const type=inbox.params?.kind==='image'?'图片':'视频';
+  send('guest:video-progress', {jobId, stage:'downloading', text:`已校验${type} ${width}×${height}，正在保存`,
+    detail:'归属依据：'+inbox.proof+'；来源：'+(result.origin||'任务卡片')+`，${width}×${height}`});
 
   send('guest:video-output-begin', {
     jobId,
@@ -1739,12 +1790,14 @@ function waitForMediaChange(ms = 1200, inbox = null) {
           n.querySelector('video,source,[data-hatch-video-wrapper],[data-hatch-thread-media],[data-video-url]'))))) finish();
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ['src','href','data-hatch-thread-media','data-video-url','data-src','data-media-url','data-download-url','data-video-src','data-file-url','data-play-url','data-playback-url','data-stream-url'] });
+      attributeFilter: ['src','href','data-hatch-thread-media','data-video-url','data-src','data-media-url','data-download-url','data-video-src','data-file-url','data-play-url','data-playback-url','data-stream-url','data-original-url','data-hd-url','data-hd-src','srcset'] });
     document.addEventListener('loadedmetadata', finish, true);
     timer = setTimeout(finish, ms);
     if (inbox) {
       inbox.wake = finish;
-      if ([...inbox.probes.values()].some(p=>p.done)) finish();
+      // A completed candidate can remain buffered while a larger one loads.
+      // Waking repeatedly for it starves the page's timers and network events.
+      if ([...inbox.probes.values()].some(p=>p.done&&!p.observed)) finish();
     }
   });
 }
@@ -1778,6 +1831,7 @@ function rejectVideo(meta, params) {
   if (!meta || !meta.width || !meta.height || !Number.isFinite(meta.duration) || meta.duration <= 0) return '媒体无有效视频轨道';
   const {width, height, duration} = meta;
   if (params.ratio !== '1:1' && width === 480 && height === 480 && Math.abs(duration - 119 / 24) < 0.015) return 'Muse 头像动画';
+  if (params.ratio === 'smart') return ''; // provenance and avatar checks still apply
   const [x,y] = String(params.ratio || '').split(':').map(Number);
   if (!x || !y || Math.abs((width / height) / (x / y) - 1) > 0.075) return '画幅不符';
   return '';
@@ -1921,6 +1975,7 @@ function beginProbe(card, src, viewer, inbox) {
   probeMedia(task, inbox).then(result => {
     if (inbox.probes.get(src) !== task) return;
     task.result = result;
+    task.finishedAt = Date.now();
     task.done = true;
     inbox.wake?.();
   });
@@ -1936,10 +1991,353 @@ function stopProbes(inbox, token) {
 
 // A failed or expired source never occupies an output slot. Validated files
 // are committed serially, with task provenance and digest rechecked at commit.
+async function pictureDigest(buffer){
+  const hash=await crypto.subtle.digest('SHA-256',buffer);
+  return [...new Uint8Array(hash)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+
+// A reply's currentSrc is often only the thumbnail. Never invent size
+// parameters: consider only variants explicitly supplied by this one attachment.
+const PICTURE_BOX='picture,[data-hatch-image-wrapper],'+MEDIA_SELECTOR+',[data-attachment-id]';
+function pictureScope(img){
+  let scope=img;
+  for(let el=img.parentElement;el && el!==document.body;el=el.parentElement){
+    if(el.querySelectorAll('img').length>1)break;
+    if(el.matches(PICTURE_BOX+',a[href],button,[role=button],'+REPLY))scope=el;
+    if(el.matches(REPLY+','+OVERLAY))break;
+  }
+  return scope;
+}
+
+function pictureSources(img,scope,viewer=false){
+  const entries=new Map();
+  function add(raw,rank,hint=0){
+    if(typeof raw!=='string' || !raw.trim() || raw.startsWith('#'))return;
+    try{
+      const src=new URL(raw,document.baseURI).href;
+      if(!/^(?:https?:|blob:|data:image\/(?:png|jpeg|webp|avif|gif)[;,])/i.test(src))return;
+      const previous=entries.get(src);
+      if(!previous||previous.rank<rank)entries.set(src,{src,rank,hint,viewer});
+    }catch{}
+  }
+  if(img){
+    add(img.currentSrc,1);add(img.src,1);
+    const sources=[img,...(img.closest('picture')?.querySelectorAll('source[srcset]')||[])];
+    for(const el of sources){
+      for(const match of (el.srcset||'').matchAll(/(?:^|,\s*)(\S+?)\s+(\d+(?:\.\d+)?)[wx](?=\s*(?:,|$))/g))
+        add(match[1],2,Number(match[2]));
+    }
+  }
+  const keys=['data-original-url','data-original-src','data-full-src','data-full-url','data-download-url','data-hd-src','data-fullsize-url','data-file-url','data-image-url','data-original'];
+  const selector=keys.map(k=>'['+k+']').join(',')+',a[href],'+MEDIA_SELECTOR;
+  for(const el of new Set([img,scope,...scope.querySelectorAll(selector)])){
+    if(!el || el.closest(USER_TURN+',nav,aside,[data-testid*="avatar" i]'))continue;
+    for(const k of keys){
+      const value=el.getAttribute(k);
+      if(value && /^(?:https?:|blob:|data:image\/|\.?\/)/i.test(value))add(value,4);
+    }
+    if(el.matches('a[href]') && (el.hasAttribute('download') || el.contains(img) && /\.(?:png|jpe?g|webp|avif)(?:$|[?#])/i.test(el.href) ||
+      /^(下载原图|下载图片|保存图片|download(?: image| original)?)$/i.test(el.getAttribute('aria-label')||'')))add(el.getAttribute('href'),4);
+    if(el.hasAttribute('data-hatch-thread-media')){
+      try{
+        const m=JSON.parse(el.getAttribute('data-hatch-thread-media'));
+        for(const item of [m,m?.image,m?.media]){
+          for(const k of ['originalUrl','original_url','downloadUrl','download_url','fullUrl','full_url','fileUrl','file_url','imageUrl','image_url'])
+            add(item?.[k],4);
+        }
+      }catch{}
+    }
+  }
+  return [...entries.values()];
+}
+
+// Only inspect a viewer newly opened from the verified card. If a person
+// interacts, neither adopt nor close the person's viewer.
+// A 498px-wide chat card is a placeholder even when it decodes correctly.
+// Never use CSS size as evidence that the underlying bytes are full size.
+function smallPreview(w,h){
+  return Math.max(w,h)<=512 || w===498 || h===498;
+}
+function pictureTrace(detail){
+  send('guest:picture-trace',{jobId:video.jobId,detail});
+}
+function viewerInfo(root){
+  const r=root.getBoundingClientRect();
+  const imgs=[...root.querySelectorAll('img')].slice(0,5).map(i=>i.naturalWidth+'×'+i.naturalHeight);
+  const widgets=[...root.querySelectorAll('input,textarea,canvas,video')].slice(0,4).map(i=>i.localName==='input'?i.type:i.localName);
+  return root.localName+' '+Math.round(r.width)+'×'+Math.round(r.height)+'；图片 '+(imgs.join('/')||'无')+'；控件 '+(widgets.join('/')||'无');
+}
+// A Muse viewer may include a history strip and an entire editor. Do not
+// traverse its links: only the newly opened main picture can be a source.
+// Sample actual decoded pixels (not the CSS layout or a screenshot). In a
+// mixed viewer the selected file must visually match the task's own preview.
+async function pictureSample(bytes){
+  const img=await createImageBitmap(new Blob([bytes]),{resizeWidth:32,resizeHeight:24,resizeQuality:'high'});
+  try{
+    const canvas=document.createElement('canvas');
+    canvas.width=32;canvas.height=24;
+    const c=canvas.getContext('2d');
+    c.drawImage(img,0,0);
+    return c.getImageData(0,0,32,24).data;
+  }finally{img.close();}
+}
+async function matchesPreview(low,high){
+  if(!low||Math.abs((low.width/low.height)/(high.width/high.height)-1)>.035)return false;
+  const [a,b]=await Promise.all([pictureSample(low.buffer),pictureSample(high.buffer)]);
+  let sum=0,large=0;
+  for(let i=0;i<a.length;i+=4){
+    const d=(Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]))/3;
+    sum+=d;if(d>32)large++;
+  }
+  return sum/(a.length/4)<10&&large<.055*(a.length/4);
+}
+function viewerImages(root,card,before){
+  const found=[];
+  for(const img of root.querySelectorAll('img')){
+    if(img===card||before.has(img)||!isVisible(img)||!img.complete||img.closest('nav,aside,[data-testid*="avatar" i],'+USER_TURN+','+QUOTE+',[aria-hidden=true],[hidden],[aria-busy=true]'))continue;
+    const r=img.getBoundingClientRect();
+    if(Math.max(r.width,r.height)<180||Math.min(img.naturalWidth,img.naturalHeight)<128||
+       r.right<0||r.bottom<0||r.left>=innerWidth||r.top>=innerHeight)continue;
+    if(Math.abs(img.naturalWidth/img.naturalHeight/(card.naturalWidth/card.naturalHeight)-1)>.035)continue;
+    if([TASK_ID,MESSAGE_ID,REPLY_TO,['data-attachment-id']].some(keys=>{
+      const a=card.closest(attrSelector(keys)),b=img.closest(attrSelector(keys));
+      return a&&b&&attrOf(a,keys)!==attrOf(b,keys);
+    }))continue;
+    if(/blur\((?!0px)/.test(getComputedStyle(img).filter))continue;
+    found.push({img,area:r.width*r.height});
+  }
+  return found.sort((a,b)=>b.area-a.area);
+}
+async function pictureViewer(card,token){
+  const button=card.closest('button,[role=button],[aria-haspopup=dialog]');
+  const link=card.closest('a[href]');
+  const skip=reason=>{pictureTrace('未打开大图：'+reason);};
+  if(manualInProgress())return skip('原界面正在操作或存在草稿');
+  if(card.closest('form,[download],[aria-haspopup=menu]'))return skip('卡片位于表单、下载或菜单控件内');
+  if(link && !link.getAttribute('href').startsWith('#'))return skip('卡片是独立链接');
+  if(button&&(!isEnabled(button)||/删除|重试|保存|下载|分享|编辑|重新生成|save|download|retry|delete|share|edit|generate/i.test(button.getAttribute('aria-label')||'')))return skip('非查看动作');
+  const overlayRoots=()=>{
+    const nodes=[...document.querySelectorAll(OVERLAY)].filter(isVisible);
+    return nodes.filter(el=>!nodes.some(other=>other!==el&&other.contains(el)));
+  };
+  if(overlayRoots().length)return skip('原界面已有窗口');
+  const seq=video.actionSeq, before=new Set(document.images);
+  const cw=card.naturalWidth,ch=card.naturalHeight;
+  const clickable=button||card.closest(PICTURE_BOX)||/zoom-in|pointer/.test(getComputedStyle(card).cursor);
+  if(!clickable&&!smallPreview(cw,ch))return;
+  if(!clickEl(card))return skip('点击失败');
+  pictureTrace('已请求查看任务卡片 '+cw+'×'+ch);
+  let root,changed=0,prior,priorImg,openedAt=0,snapshot='',snapAt=0;
+  const started=Date.now(),until=started+30000;
+  while(Date.now()<until&&token===state.token&&seq===video.actionSeq&&card.isConnected){
+    const opened=overlayRoots();
+    if(!opened.length){
+      const portals=new Set();
+      for(const img of document.images){
+        if(before.has(img)||img===card||img.closest(NO_READ+','+USER_TURN+','+REPLY)||!isVisible(img))continue;
+        for(let el=img.parentElement;el&&el!==document.body;el=el.parentElement){
+          if(getComputedStyle(el).position!=='fixed')continue;
+          const r=el.getBoundingClientRect();
+          if(r.width>=innerWidth*.6&&r.height>=innerHeight*.6&&!el.contains(card)){portals.add(el);break;}
+        }
+      }
+      opened.push(...portals);
+    }
+    if(opened.length>1)return skip('出现多个浮层');
+    if(!opened.length&&(!root&&Date.now()-started>5500||root))break;
+    if(opened.length===1){
+      if(root&&root!==opened[0])return skip('大图容器已更换');
+      root=opened[0];openedAt||=Date.now();
+      const all=[...root.querySelectorAll('img')];
+      const mixed=!!root.querySelector(USER_TURN+',video,input,textarea')||all.length>1;
+      const candidates=viewerImages(root,card,before);
+      const stateInfo=all.map(i=>{
+        const r=i.getBoundingClientRect();
+        return [i.naturalWidth+'×'+i.naturalHeight,Math.round(r.width)+'×'+Math.round(r.height),
+          (i.currentSrc||i.src)===(card.currentSrc||card.src)?'同源':'',candidates.some(c=>c.img===i)?'候选':''].filter(Boolean).join('/');
+      }).filter((_,n)=>Math.max(all[n].getBoundingClientRect().width,all[n].getBoundingClientRect().height)>=160).slice(0,6).join('，');
+      if(snapshot!==stateInfo&&Date.now()-snapAt>700){pictureTrace('查看窗口：'+all.length+' 张；'+stateInfo);snapshot=stateInfo;snapAt=Date.now();}
+      const active=candidates.filter(x=>x.area>=candidates[0].area*.65);
+      const clear=active.filter(x=>!smallPreview(x.img.naturalWidth,x.img.naturalHeight));
+      const img=clear.length===1?clear[0].img:(!mixed&&active.length===1?active[0].img:null);
+      if(img){
+        const key=[img.currentSrc||img.src,img.naturalWidth,img.naturalHeight,img.srcset].join('|');
+        if(prior!==key||priorImg!==img){changed=Date.now();prior=key;priorImg=img;}
+        const canRead=!smallPreview(img.naturalWidth,img.naturalHeight);
+        const scope=mixed?(img.closest('picture')||img):root;
+        if((canRead&&Date.now()-changed>=1600)||(!mixed&&Date.now()-openedAt>2000&&pictureSources(img,scope,true).some(e=>e.rank>1&&e.src!==img.currentSrc))){
+          await img.decode().catch(()=>{});
+          if(img.complete&&root.contains(img)&&seq===video.actionSeq&&
+             key===[img.currentSrc||img.src,img.naturalWidth,img.naturalHeight,img.srcset].join('|'))
+            return {root,img,seq,scope,mixed};
+        }
+      }else priorImg=null;
+    }
+    await sleep(180);
+  }
+  pictureTrace('等待大图 '+Math.round((Date.now()-started)/100)/10+' 秒；'+(root?viewerInfo(root):'未找到窗口'));
+  if(root?.isConnected&&video.actionSeq===seq&&root.querySelector('img')&&!root.contains(card))
+    await closeVideoViewer(root,token);
+}
+
+async function readPicture(img,src,inbox,signal) {
+  const blocked=hash=>inbox.hashes.has(hash)||inbox.params.excludedHashes?.includes(hash)||inbox.params.otherOutputs?.includes(hash);
+  let bytes,decoded;
+  try{
+    const response=await fetch(src,{signal,credentials:'same-origin',cache:'force-cache'});
+    if(response.ok && response.status!==206 && Number(response.headers.get('content-length')||0)<=64*1024*1024){
+      const blob=await response.blob();
+      if(blob.size && blob.size<=64*1024*1024 && !/^(?:text\/|image\/svg)/i.test(blob.type))bytes=await blob.arrayBuffer();
+    }
+  }catch{}
+  if(signal.aborted)throw Error('图片地址响应超时');
+  // srcset density descriptors can make naturalWidth smaller than the file.
+  // Decode the actual bytes and never resize to the CSS or thumbnail width.
+  if(bytes){
+    const sha256=await pictureDigest(bytes);
+    if(blocked(sha256))throw Error('重复图片或参考图');
+    decoded=await createImageBitmap(new Blob([bytes]));
+    if(bytes.byteLength>24 && new DataView(bytes).getUint32(0)===0x89504e47){
+      const {width,height}=decoded;
+      decoded.close();
+      return {width,height,duration:0,ext:'png',buffer:bytes,sha256};
+    }
+  }
+  if(!decoded && (!img || (img.currentSrc||img.src)!==src))throw Error('无法读取图片版本');
+  const width=decoded?.width||img.naturalWidth,height=decoded?.height||img.naturalHeight;
+  const canvas=document.createElement('canvas');
+  try {
+    if(Math.min(width,height)<128||width*height>40000000)throw Error('图片尺寸不适用');
+    canvas.width=width;canvas.height=height;
+    canvas.getContext('2d').drawImage(decoded||img,0,0,width,height);
+    const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+    if(!blob||blob.size>64*1024*1024)throw Error('无法保存图片');
+    const buffer=await blob.arrayBuffer(),sha256=await pictureDigest(buffer);
+    if(blocked(sha256))throw Error('重复图片或参考图');
+    return {width,height,duration:0,ext:'png',buffer,sha256};
+  }finally{decoded?.close();canvas.width=canvas.height=0;}
+}
+
+async function bestPicture(card,inbox,token){
+  const viewer=await pictureViewer(card,token);
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),16000);
+  try{
+    const direct=pictureSources(card,pictureScope(card));
+    const sources=[...(viewer?pictureSources(viewer.img,viewer.scope,true):[]),...direct];
+    const seen=new Set();
+    const ranked=sources.sort((a,b)=>b.rank-a.rank || Number(b.viewer)-Number(a.viewer) || b.hint-a.hint)
+      .filter(e=>!seen.has(e.src)&&seen.add(e.src));
+    // Decode all candidates before deciding. Never upscale a thumbnail.
+    const list=ranked.slice(0,6);
+    const fallback=ranked.find(e=>e.src===(card.currentSrc||card.src));
+    if(fallback&&!list.includes(fallback))list.push(fallback);
+    let best,error;
+    for(const item of list){
+      if(token!==state.token||!card.isConnected||controller.signal.aborted)break;
+      try{
+        const source=item.viewer?viewer.img:card;
+        const result=await readPicture(source,item.src,inbox,AbortSignal.any([controller.signal,AbortSignal.timeout(6500)]));
+        if(((item.viewer&&viewer.mixed)||inbox.matchedCard===card)&&!smallPreview(result.width,result.height)){
+          const ref=inbox.lowPicture?.src===(card.currentSrc||card.src)?inbox.lowPicture.result:
+            await readPicture(card,card.currentSrc||card.src,inbox,AbortSignal.timeout(4800));
+          if(!await matchesPreview(ref,result)){
+            pictureTrace('大图与本轮卡片画面不匹配，已跳过');continue;
+          }
+          pictureTrace('已核对本轮预览与大图画面 '+result.width+'×'+result.height);
+        }
+        const area=result.width*result.height;
+        if(Math.min(result.width,result.height)<128 || area>40000000)continue;
+        if(!best||area>best.width*best.height)best={...result,...item};
+      }catch(err){error=err;}
+    }
+    pictureTrace('已核对 '+list.length+' 个候选，最大可读 '+(best?best.width+'×'+best.height:'无')+
+      (viewer?'，来自查看窗口 '+viewerInfo(viewer.root):'，无可用查看窗口')+(error?'；读取错误 '+error.name:''));
+    if(!best)throw error||Error('图片尚不可读');
+    if(smallPreview(best.width,best.height)){
+      throw Error('仅有 '+best.width+'×'+best.height+' 预览，等待高清原图');
+    }
+    if(viewer && (viewer.seq!==video.actionSeq || !viewer.root.contains(viewer.img)))throw Error('预览发生变化，重新核对');
+    if(best.viewer && (video.actionSeq!==viewer.seq || !viewer.root.isConnected || !viewer.img.isConnected ||
+       !pictureSources(viewer.img,viewer.scope,true).some(e=>e.src===best.src)))throw Error('图片预览已变化，重新核对');
+    if(!best.viewer && !pictureSources(card,pictureScope(card)).some(e=>e.src===best.src))throw Error('图片来源已变化，重新核对');
+    best.origin=best.rank===4?'原图或下载链接':best.viewer?'大图预览':best.rank===2?'多尺寸图片':'卡片图片（未提供更大可读版本）';
+    return best;
+  }finally{
+    clearTimeout(timer);
+    if(viewer && video.actionSeq===viewer.seq && viewer.img.isConnected && viewer.root.contains(viewer.img))
+      await closeVideoViewer(viewer.root,token);
+  }
+}
+
+async function collectPicture(cards,inbox,token,turn,feedback){
+  if(cards.length!==1 || turn.count!==1 || feedback.quota || feedback.failure)return;
+  const card=cards[0],proof=turn.proof.get(card);
+  // An untagged reply needs a completion notice or a stable final media row.
+  const mediaOnly=card.closest(ASSISTANT) && card.closest(MEDIA_SELECTOR+',[data-hatch-image-wrapper]') &&
+    !agentStopButton() && !card.closest('[aria-busy="true"]') && !/生成中|正在生成/.test((card.closest(ASSISTANT)?.textContent||''));
+  if(!proof || (proof==='原消息范围' && ((!feedback.finished&&!mediaOnly) || turn.hasNextTurn)))return;
+  const src=card.currentSrc||card.src;
+  if(!src || inbox.indices.has(1) || inbox.used.has(card))return;
+  const now=Date.now();
+  if(!inbox.picture || inbox.picture.src!==src || inbox.picture.card!==card){
+    inbox.picture={src,card,next:now+(feedback.finished?500:1800)};
+    return;
+  }
+  if(now<inbox.picture.next)return;
+  inbox.picture.next=now+4000;
+  try{
+    send('guest:video-progress',{jobId:video.jobId,stage:'checking_media',text:'等待高清原图加载',
+      detail:'卡片 '+card.naturalWidth+'×'+card.naturalHeight+'，正在核对大图像素'});
+    if(!inbox.keptPreview&&smallPreview(card.naturalWidth,card.naturalHeight)){
+      // Snapshot the verified card before opening a viewer which may unmount it.
+      try{
+        const low=await readPicture(card,src,inbox,AbortSignal.timeout(4500));
+        const check=videoTurn(inbox.endMarker,inbox);
+        if(token!==state.token)return;
+        if(low.buffer.byteLength<=8388608 && smallPreview(low.width,low.height) &&
+           check?.count===1&&check.cards.length===1&&check.proof.get(card)===proof&&
+           (proof!=='原消息范围'||!check.hasNextTurn)&&check.after===turn.after&&
+           card.isConnected&&(card.currentSrc||card.src)===src){
+          inbox.lowPicture={src,result:low};
+          send('guest:video-preview',{jobId:inbox.jobId,width:low.width,height:low.height,
+            sha256:low.sha256,bytes:new Uint8Array(low.buffer)});
+          inbox.keptPreview=true;
+        }
+      }catch{} // A failed cache write must not stop original retrieval.
+    }
+    if(token!==state.token||!card.isConnected)return;
+    const result=await bestPicture(card,inbox,token);
+    if(token!==state.token)return;
+    const verified=videoTurn(inbox.endMarker,inbox);
+    if(!card.isConnected || verified?.count!==1 || verified.cards.length!==1 ||
+       verified.proof.get(card)!==proof || (card.currentSrc||card.src)!==src ||
+       (proof==='原消息范围' && verified.hasNextTurn)){
+      pictureTrace('原图已读取，关闭查看窗口后未能再次确认原卡片');return;
+    }
+    const latest=readVideoFeedback(verified.after,inbox.endMarker);
+    if(latest.failure||latest.quota||(proof==='原消息范围'&&!latest.finished &&
+      (verified.after!==turn.after || (!feedback.finished && agentStopButton()))))return;
+    inbox.proof=proof;
+    const saved=await commitMedia(result,card,1,token,inbox);
+    inbox.hashes.add(saved.sha256);
+    inbox.used.add(card);
+    inbox.indices.add(1);
+    inbox.outputs.push(saved);
+  }catch(e){
+    if(token!==state.token)throw e;
+    inbox.retries++;
+    inbox.lastReason=e.name==='SecurityError'?'图片暂不允许读取':String(e.message||'图片尚不可读').slice(0,80);
+    if(smallPreview(card.naturalWidth,card.naturalHeight)&&inbox.retries>=3&&inbox.lastReason.includes('仅有 '))
+      throw new VideoFailure(inbox.lastReason+'，未将缩略图保存为成品','download');
+    inbox.picture.next=Date.now()+Math.min(15000,2000*inbox.retries);
+  }
+}
+
 async function collectReadyCards(cards, inbox, token) {
   const pending = cards.filter((card,i)=>!inbox.oldIndices.has(i+1) && !inbox.used.has(card));
   const preview = activePreview(inbox,pending,token);
-  const candidates = [];
+  const candidates = [], ranks=new Map(), ready=new Map();
   let toPreview = null;
   const now=Date.now();
   for (const card of pending) {
@@ -1950,11 +2348,13 @@ async function collectReadyCards(cards, inbox, token) {
       }
       inbox.previewed.set(card,{...last,scroll:now,click:last?.click || 0});
     }
-    const direct=cardMediaUrls(card);
+    const direct=cardMediaUrls(card,ranks);
     const viewer=preview?.card===card ? preview.viewer : null;
     for (const src of direct) candidates.push({card,src,viewer:null});
-    if (viewer) for (const src of cardMediaUrls(viewer)) candidates.push({card,src,viewer});
-    const needsPreview = !direct.length || direct.every(url=>{
+    if (viewer) for (const src of cardMediaUrls(viewer,ranks)) candidates.push({card,src,viewer});
+    const mayHaveOriginal = !last?.click && !direct.some(url=>ranks.get(url)>0)
+      && !!resultTile(card).querySelector('video,button[aria-label*="预览"],button[aria-label*="查看视频"],[data-testid*="preview"]');
+    const needsPreview = mayHaveOriginal || !direct.length || direct.every(url=>{
       const t=inbox.probes.get(url);
       return (t && !t.bytes && now-t.started>=2500) || inbox.attempts.has(url);
     });
@@ -1975,8 +2375,9 @@ async function collectReadyCards(cards, inbox, token) {
       continue;
     }
     if (!task.done) continue;
-    inbox.probes.delete(src);
+    task.observed=true;
     const result=task.result;
+    if (result.retry || result.rejected || inbox.hashes.has(result.sha256)) inbox.probes.delete(src);
     if (result.retry) {
       const n=(inbox.attempts.get(src)?.n||0)+1;
       inbox.attempts.set(src,{n,next:now+mediaRetryMs(n)});
@@ -1989,11 +2390,42 @@ async function collectReadyCards(cards, inbox, token) {
       inbox.lastReason=result.rejected || '重复视频';
       continue;
     }
+    // Keep one validated winner per card. A fast preview cannot pre-empt a
+    // larger rendition, and a second slot stays available for new sources.
+    const prev=ready.get(task.card);
+    if(!prev){ready.set(task.card,task);continue;}
+    const diff=result.width*result.height-prev.result.width*prev.result.height ||
+      (ranks.get(src)||0)-(ranks.get(prev.src)||0) || result.buffer.byteLength-prev.result.buffer.byteLength;
+    const winner=diff>0?task:prev, loser=diff>0?prev:task;
+    ready.set(task.card,winner);
+    inbox.probes.delete(loser.src);
+    inbox.attempts.set(loser.src,{next:Infinity});
+  }
+  for(const task of ready.values()){
+    const {src,result,card}=task;
+    const rank=ranks.get(src)||0,age=now-task.finishedAt;
+    // Allow the card to populate its source list. A stalled inline preview
+    // never delays a verified original for the entire network timeout.
+    const waiting=candidates.some(c=>{
+      if(c.card!==card||c.src===src)return false;
+      const other=inbox.probes.get(c.src);
+      if(!other)return !inbox.attempts.has(c.src) && age<3500;
+      if(other.done)return false;
+      return age<1600 || ((ranks.get(c.src)||0)>rank && age<12500) ||
+        (other.bytes>0 && now-other.lastByte<20000 && age<30000);
+    });
+    const grace=rank<3 || Math.min(result.width,result.height)<480;
+    if(waiting || (grace && age<1700) || (grace && preview?.card===card && !preview.viewer && age<2700))continue;
     if (token!==state.token) throw new VideoFailure('任务已停止','canceled');
     const verified=videoTurn(inbox.endMarker,inbox);
     if (!task.card.isConnected || !verified?.proof.has(task.card) ||
         (task.viewer && (preview?.viewer!==task.viewer || preview.actionSeq!==video.actionSeq)) ||
-        !cardMediaUrls(task.viewer||task.card).includes(src)) continue;
+        !cardMediaUrls(task.viewer||task.card).includes(src)) {
+      inbox.probes.delete(src);
+      continue;
+    }
+    inbox.probes.delete(src);
+    result.origin=rank===4?'原片或下载链接':rank===3?'高清链接':task.viewer?'本任务预览层':'本任务视频卡片';
     let index=1;
     while(inbox.indices.has(index)) index++;
     if (index>inbox.expected) return;
@@ -2022,7 +2454,7 @@ async function collectReadyCards(cards, inbox, token) {
   }
   if (inbox.preview?.viewer && !preview) {
     const {viewer,card}=inbox.preview;
-    for (const src of cardMediaUrls(viewer)) candidates.push({card,src,viewer});
+    for (const src of cardMediaUrls(viewer,ranks)) candidates.push({card,src,viewer});
   }
   if (pending.length) {
     const card=pending[0], tile=resultTile(card);
@@ -2042,7 +2474,8 @@ async function collectReadyCards(cards, inbox, token) {
   }
   // New sources beat retries. A changing URL invalidates its predecessor
   // immediately and the newly available file does not wait for the old timeout.
-  candidates.sort((a,b)=>Number(inbox.attempts.has(a.src))-Number(inbox.attempts.has(b.src)));
+  candidates.sort((a,b)=>Number(inbox.attempts.has(a.src))-Number(inbox.attempts.has(b.src)) ||
+    (ranks.get(b.src)||0)-(ranks.get(a.src)||0));
   for(const {card,src,viewer} of candidates){
     if (inbox.probes.size>=2) break;
     if (inbox.used.has(card) || inbox.probes.has(src) || !card.isConnected ||
@@ -2120,25 +2553,65 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
       located = true;
       locatedAt = Date.now();
       if (retrieveOnly) {
-        turn.start.parentElement.scrollIntoView({block:'center'});
+        turn.start.parentElement.scrollIntoView({block:inbox.params?.kind==='image'?'end':'center'});
         send('guest:video-progress', {jobId,stage:'located',text:'已定位原任务，正在查收其回复',
           detail: `当前结果卡片 ${turn.cards.length} 个${turn.hasNextTurn ? '，已隔离后续消息' : ''}，回复 ${turn.after?.length || 0} 字`});
       }
     }
+    if(retrieveOnly&&turn?.count===1&&inbox.params?.previewKey&&turn.hasNextTurn&&inbox.previewCandidates?.length&&!manualInProgress()){
+      inbox.triedPreviews ||= new WeakMap();
+      for(const candidate of inbox.previewCandidates){
+        const src=candidate.currentSrc||candidate.src;
+        if(!src||inbox.triedPreviews.get(candidate)===src)continue;
+        inbox.triedPreviews.set(candidate,src);
+        try{
+          const low=await readPicture(candidate,src,inbox,AbortSignal.timeout(4000));
+          if(token!==state.token)throw new VideoFailure('任务已停止','canceled');
+          if(low.sha256!==inbox.params.previewKey.sha256||!candidate.isConnected||src!==(candidate.currentSrc||candidate.src))continue;
+          inbox.matchedCard=candidate;inbox.matchedSrc=src;inbox.lowPicture={src,result:low};inbox.keptPreview=true;
+          pictureTrace('本轮之后有其他对话，已按本地预览文件指纹确认原卡片');
+          break;
+        }catch(e){if(token!==state.token)throw e;}
+      }
+      if(inbox.matchedCard&&inbox.previewCandidates.includes(inbox.matchedCard)&&inbox.matchedSrc===(inbox.matchedCard.currentSrc||inbox.matchedCard.src))continue;
+    }
     const cards = (turn?.cards || []).filter((card) => !baseline.nodes.has(card));
     const feedback = readVideoFeedback(turn?.after, endMarker);
+    if(inbox.params?.kind==='image'&&!feedback.failure&&!feedback.quota &&
+        /^(?:图片已生成|已生成图片|图片生成完成)(?:[，。！!：:\s]|$)/m.test(feedback.after))feedback.finished=true;
+    // Hydrate lazy attachments just below the end of a long prompt. Only
+    // visit the bounded reply rows, never unrelated history or user uploads.
+    if(retrieveOnly&&inbox.params?.kind==='image'&&turn?.count===1&&!cards.length&&
+       !manualInProgress()&&(!turn.hasNextTurn||inbox.params.previewKey)&&Date.now()>(inbox.nextImageScroll||0)){
+      inbox.nextImageScroll=Date.now()+3200;
+      const anchor=turn.start.parentElement;
+      if(inbox.params.previewKey&&turn.hasNextTurn)pictureTrace('已定位原任务，等待与预览指纹相同的卡片，当前可见图片 '+pictureCards().length+'，可核对候选 '+(inbox.previewCandidates?.length||0));
+      const scope=anchor.closest('[data-hatch-thread],[role=log],main')||document.body;
+      const rows=[];
+      for(const row of scope.querySelectorAll(USER_TURN+','+REPLY)){
+        if(row.contains(anchor)||!(anchor.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING)||row.closest(NO_READ))continue;
+        if(row.closest(USER_TURN)||rows.length>=6)break;
+        if(!row.parentElement.closest(REPLY)&&!guideFor(row))rows.push(row);
+      }
+      if(rows.length){
+        const row=rows[(inbox.lazyRow||0)%rows.length];inbox.lazyRow=(inbox.lazyRow||0)+1;
+        row.scrollIntoView({block:'center'});
+        for(const img of row.querySelectorAll('img[loading="lazy"]'))if(!ignoredPicture(img))img.loading='eager';
+      }
+    }
     const {after,quota,failure} = feedback;
     const sending = SEND_PENDING_RE.test(after);
     const unconfirmedLabel = UNCONFIRMED_RE.test(after);
     const onlyGuide = turn?.guide && !feedback.started && !feedback.finished && !after.trim() && !cards.length;
     const busy = !inbox.isolated && !!agentStopButton();
-    if (feedback.limited) inbox.modelLimited = true;
+    if (inbox.params?.kind!=='image' && feedback.limited) inbox.modelLimited = true;
     if (sending || onlyGuide) uncertain = true;
     if (feedback.started && !quota && !failure) acknowledged = true;
     if (feedback.finished) reportedDone = true;
     if (cards.length || inbox.probes?.size || inbox.preview) {
       if (cards.length && !firstCardAt) firstCardAt = Date.now();
-      await collectReadyCards(cards, inbox, token);
+      if(inbox.params?.kind==='image')await collectPicture(cards,inbox,token,turn,feedback);
+      else await collectReadyCards(cards, inbox, token);
       if (inbox.indices.size >= expected) break;
     }
     const now = Date.now();
@@ -2162,9 +2635,9 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
         !video.manualEdit && !video.chatNoted && !manualInProgress() && !composerTextarea()?.value?.trim() &&
         !attachmentCount();
       retrySince = canRetry ? retrySince || now : 0;
-      const grace = feedback.resultUnknown ? 8000 : terminal ? (busy ? 3500 : 1500) : 30000;
+      const grace = feedback.resultUnknown || feedback.lateCheck ? 8000 : terminal ? (busy ? 3500 : 1500) : 30000;
       const checkingVideo = (terminal || feedback.resultUnknown) &&
-        (moving || (probing && now-errorSince < (feedback.resultUnknown ? 30000 : 8000)));
+        (moving || (probing && now-errorSince < (feedback.resultUnknown || feedback.lateCheck ? 30000 : 8000)));
       if (now - errorSince >= grace && !checkingVideo && (!canRetry || now - retrySince >= 5000)) {
         if (inbox.indices.size) break;
         throw new VideoFailure(feedback.message, kind, {quota,terminal,retryable:canRetry,modelLimited:inbox.modelLimited});
@@ -2228,7 +2701,10 @@ async function monitorVideoTurn({ baseline, inbox, pending = false, token, reche
       stage='confirming';
       text='已隔离后续对话，正在核对原任务的成片归属';
     } else if (firstCardAt) {
-      [stage,text]=describeMedia(inbox,now-firstCardAt,cards,video.autoMode);
+      if(inbox.params?.kind==='image'){
+        stage='checking_media';
+        text=inbox.lastReason?'等待可读原图：'+inbox.lastReason:'已发现图片，正在核对任务归属和原图';
+      }else [stage,text]=describeMedia(inbox,now-firstCardAt,cards,video.autoMode);
     } else if (kind) {
       stage = 'verifying';
       text = '正在核对本次任务的返回状态';
@@ -2323,7 +2799,7 @@ async function runVideoJob(payload, token) {
     await requestWorkerUpload(jobId, assetCount, token);
   }
 
-  const baseline = { endMarker, nodes: new Set(videoCards()) };
+  const baseline = { endMarker, nodes: new Set(video.image?pictureCards():videoCards()) };
 
   send('guest:video-progress', { jobId, stage: 'sending', text: '正在向 Muse 提交任务' });
   const delivery = await submitVideoPrompt(endMarker, prompt, token);
@@ -2382,6 +2858,36 @@ function locateTargetForNode(node) {
   return parent;
 }
 
+// "group/sidebar-wrapper" is the entire Muse layout, not a sidebar. Only
+// skip that structural wrapper; still reject any enclosing real sidebar.
+function outsideRoom(el){
+  for(let node=el.closest(SIDE_PANEL);node;node=node.parentElement?.closest(SIDE_PANEL)){
+    if(!node.classList.contains('group/sidebar-wrapper')||node.matches('[data-testid*="sidebar" i],[role="complementary"]'))return true;
+  }
+  return false;
+}
+// Soft wrapping, zero-width separators and markdown rendering can split a
+// control label. Never normalize actual chat text or infer an ACK from prose.
+function roomLabel(s){
+  return String(s||'').replace(/[\s\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu,'')
+    .replace(/(?:【|\[|［)(创作对话|对话正文结束|对话回复|对话结束确认)[·:：]([a-fA-F0-9-]{36})(?:】|\]|］)/gu,
+      (_,label,key)=>'【'+label+'·'+key.toLowerCase()+'】');
+}
+function ownedRoomMessage(el,start,end){
+  const text=roomLabel(el.textContent),i=text.indexOf(start);
+  return i>=0&&text.indexOf(end,i+start.length)>i;
+}
+function roomMessage(id,turn){
+  if(!roomKeys(id,turn))return null;
+  const start='【创作对话·'+id+'】',end='【对话正文结束·'+turn+'】';
+  const rows=[...document.querySelectorAll(USER_TURN+','+BUBBLE)].filter(el=>
+    !outsideRoom(el)&&!el.closest(NO_READ+','+ASSISTANT+',[contenteditable=true]')&&
+    !el.querySelector(QUOTE)&&isVisible(el)&&!guideFor(el)&&
+    ownedRoomMessage(el,start,end));
+  const found=rows.filter(r=>!rows.some(v=>r!==v&&r.contains(v)));
+  return found.length===1?found[0]:null;
+}
+
 async function handleLocateMarker(payload) {
   const jobId = String((payload && payload.jobId) || '');
   const marker = String((payload && payload.marker) || '').trim();
@@ -2390,10 +2896,11 @@ async function handleLocateMarker(payload) {
     return;
   }
   for (let attempt = 0; attempt < 16; attempt++) {
-    const node = (/^m-[a-z0-9]+$/i.test(marker) && videoTurn(`【最高指令结束·${marker}】`)?.start)
+    const roomTarget=payload.room?roomMessage(payload.room,payload.turn):null;
+    const node = payload.room ? roomTarget : (/^m-[a-z0-9]+$/i.test(marker) && videoTurn(`【最高指令结束·${marker}】`)?.start)
       || findLocateMarkerNode(marker);
     if (node) {
-      const target = locateTargetForNode(node) || node.parentElement;
+      const target = roomTarget || locateTargetForNode(node) || node.parentElement;
       if (target) {
         clearLocateHighlight();
         const props = ['outline', 'outline-offset', 'box-shadow', 'transition'];
@@ -2445,6 +2952,7 @@ function startVideoJob(payload, retrieveOnly = false) {
   cancelPendingTotp();
   state.running = false;
   video.active = true;
+  video.image = payload?.params?.kind==='image';
   video.autoMode = payload.autoMode === true;
   video.retryOf = retrieveOnly ? null : payload.retryOf;
   video.submittedText = '';
@@ -2579,4 +3087,600 @@ function boot() {
   }
 }
 
+// An untagged reply must be in the one bounded exchange after the exact
+// submitted turn. Explicit links/tags win; do not adopt arbitrary page text.
+let chatWatch;
+function bubbleSide(row,anchor){
+  if(row.closest(USER_TURN))return 'out';
+  if(row.closest(ASSISTANT))return 'in';
+  if(!row.matches(BUBBLE))return '';
+  const sent=anchor.closest(BUBBLE)||anchor.querySelector(BUBBLE)||anchor;
+  const a=sent.getBoundingClientRect(),b=row.getBoundingClientRect();
+  const mine=getComputedStyle(sent).backgroundColor,other=getComputedStyle(row).backgroundColor;
+  const colored=mine!=='transparent'&&!mine.endsWith(', 0)');
+  if((colored&&mine===other)||Math.abs(b.right-a.right)<5&&b.left>=a.left-4)return 'out';
+  if((colored&&mine!==other&&b.left<a.left-8)||b.right<a.right-24&&b.left<a.left-8)return 'in';
+  return '';
+}
+const ROOM_FILES='a[download][href],[data-file-url],[data-download-url],'+
+  ['pdf','zip','docx','xlsx','pptx','csv','txt','md','srt','mp4','webm','mp3','wav'].map(ext=>'a[href$=".'+ext+'" i]').join(',');
+// Actual reply attachments can have attachment ids too. Ignore the composer
+// and user turns, not an incoming document just because it carries such an id.
+const ROOM_IGNORE=NO_READ.replace(',[data-hatch-attachment],[data-attachment-id]','');
+const ROOM_CARDS=MEDIA_SELECTOR+','+CARD_SELECTOR+',[data-video-url],'+ROOM_FILES;
+const cleanRoomText=s=>s.replace(/\r\n?/g,'\n').replace(/[\u200b\ufeff]/g,'')
+  .replace(/\n(?:[ \t\u00a0]*\n){2,}/g,'\n\n').replace(/^\s*\n|\s+$/g,'');
+function roomAttachments(row){
+  const result=[];
+  const inside=sel=>[...(row.matches(sel)?[row]:[]),...row.querySelectorAll(sel)];
+  const items=inside('video,audio,img,'+ROOM_CARDS);
+  if(!items.length)return [];
+  const videos=new Set(videoCards().filter(el=>row.contains(el)));
+  for(const el of items){
+    if(!isVisible(el)||el.closest(ROOM_IGNORE+','+USER_TURN)||guideFor(el))continue;
+    if(result.some(m=>m.part.contains(el)))continue;
+    const card=el.matches(MEDIA_SELECTOR+','+CARD_SELECTOR+',video,[data-video-url]');
+    if(card&&[...videos].some(c=>c===el||el.contains(c))){
+      const part=[...videos].find(c=>el.contains(c));
+      const ranks=new Map(),sources=cardMediaUrls(part,ranks).sort((a,b)=>ranks.get(b)-ranks.get(a));
+      result.push({kind:'video',part,src:sources[0]||'',sources});continue;
+    }
+    if(el.matches('video[loop]'))continue;
+    if(el.matches('img')){
+      if(Math.min(el.naturalWidth,el.naturalHeight)<64||/emoji|avatar|sticker|loading|头像|表情/i.test(el.alt||'')||
+        el.closest(CARD_SELECTOR)||[...videos].some(c=>c.contains(el)))continue;
+      const r=el.getBoundingClientRect();if(Math.max(r.width,r.height)<48)continue;
+    }
+    let kind=el.localName,src=el.currentSrc||el.src||el.querySelector('source[src]')?.src;
+    if(el.matches(ROOM_FILES)){
+      src=el.getAttribute('data-file-url')||el.getAttribute('data-download-url')||el.href;
+      kind='file';
+    }else if(!['video','audio','img'].includes(kind))continue;
+    if(src)result.push({kind,part:el,src,sources:[src]});
+  }
+  return result;
+}
+function pairedMessages(ctx){
+  const first=roomMessage(ctx.id,ctx.turn);
+  if(!first)return null;
+  const anchor=first.closest(USER_TURN)||first;
+  const thread='[data-hatch-thread],[data-testid="hatch-thread"],[role="log"],main';
+  const root=anchor.closest(thread)||document.body;
+  const bound=(el,keys)=>attrOf(el.closest(attrSelector(keys)),keys);
+  const mid=bound(anchor,MESSAGE_ID)||bound(first,MESSAGE_ID);
+  const rows=[],selector=USER_TURN+','+REPLY+','+ROOM_CARDS;
+  let stopped=false,blocked=false;
+  for(const row of root.querySelectorAll(selector)){
+    if(anchor.contains(row)||row.contains(anchor)||!(anchor.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
+    if(row.closest(ROOM_IGNORE)||!isVisible(row)||(row.closest(thread)||document.body)!==root)continue;
+    if(outsideRoom(row))continue;
+    if(row.closest(USER_TURN)){stopped=true;break;}
+    if(row.parentElement.closest(REPLY)||row.parentElement.closest(ROOM_CARDS))continue;
+    if(guideFor(row)||row.closest('[role=alert],[role=status],[data-system-message],[data-message-role=system],[data-testid*="notification" i]'))continue;
+    const parent=bound(row,REPLY_TO);
+    if(parent&&(!mid||parent!==mid)){blocked=true;continue;}
+    if(row.querySelector(USER_TURN+','+QUOTE+','+OVERLAY+',[data-hatch-composer-chrome],nav,aside'))continue;
+    // Prefer the actual message body over a wrapper with timestamps/actions.
+    const bodies=row.matches(ASSISTANT)?[...row.querySelectorAll(BUBBLE)].filter(isVisible):[];
+    const body=bodies.length===1?bodies[0]:row;
+    const innerTarget=bound(body,REPLY_TO);
+    if(innerTarget&&innerTarget!==mid){blocked=true;continue;}
+    const copy=body.cloneNode(true);
+    copy.querySelectorAll('header,[role=toolbar],time,[data-testid*="avatar" i],button,[role=button],svg,script,style,[hidden],[aria-hidden=true]').forEach(e=>e.remove());
+    copy.querySelectorAll('br').forEach(e=>e.replaceWith('\n'));
+    // Children first: nested markdown containers must not each append a blank line.
+    for(const el of [...copy.querySelectorAll('p,div,li,pre,h1,h2,h3,h4,ol,ul')].reverse()){
+      if(el.matches('li'))el.prepend('• ');
+      if(el.nextSibling&&el.textContent.trim()&&!el.textContent.endsWith('\n'))el.append('\n');
+    }
+    let text=cleanRoomText(copy.textContent);
+    if(ctx.ending){
+      if(roomLabel(text).replace(/[。.!！]$/u,'')===ctx.header&&bubbleSide(row,anchor)==='in'&&row.matches(REPLY))
+        rows.push({row,text:ctx.header,parts:[],emphasis:[],strong:true});
+      continue;
+    }
+    const header=text.trimStart().startsWith(ctx.header);
+    const strong=header||!!(mid&&mid===parent);
+    if(header)text=cleanRoomText(text.trimStart().slice(ctx.header.length).replace(/^[ \t]*\n?/,''));
+    if(/【(?:创作对话|对话正文结束|最高指令|本轮用户消息)/.test(text)){stopped=true;break;}
+    if(/【(?:对话回复|对话结束确认|任务结果)·/.test(text)){blocked=true;continue;}
+    const standalone=!row.matches(REPLY);
+    if(!strong){
+      let side=bubbleSide(row,anchor);
+      if(standalone&&!side){
+        // Muse often emits a media-only tile as a sibling of the completion text.
+        const a=first.getBoundingClientRect(),b=row.getBoundingClientRect();
+        if(b.left<a.left-8&&b.right<a.right-10)side='in';
+        else if(b.left>=a.left&&Math.abs(b.right-a.right)<8)side='out';
+      }
+      if(side==='out'){stopped=true;break;}
+      if(!side){blocked=true;continue;}
+      if(blocked||/^(?:通知|无关通知|系统消息|推广|正在输入|生成中[｜|]|已完成[｜|]|额度不足[｜|]|生成失败[｜|])/i.test(text.trim()))continue;
+    }
+    const parts=roomAttachments(row);
+    if(standalone)text='';
+    if(!text.trim()&&!parts.length)continue;
+    const emphasis=[...copy.querySelectorAll('strong,b,h1,h2,h3,h4')].map(n=>n.textContent.trim())
+      .filter(v=>v&&v.length<=400&&text.includes(v)).slice(0,100);
+    if(strong)blocked=false;
+    rows.push({row,text,parts,emphasis,strong});
+  }
+  const compact=v=>String(v||'').normalize('NFKC').replace(/[\s•*_#`~]/g,'');
+  // A reply can span multiple bubbles, including attachment-only siblings. An
+  // explicit link or a restored prefix can establish the first reply; never
+  // cross the next outgoing message, a different task marker or reply target.
+  const lead=rows.findIndex(r=>r.strong),prefix=compact(ctx.prefix).slice(0,100);
+  let begin=lead>=0?lead:0;
+  if(prefix){
+    const match=rows.findIndex(r=>compact(r.text).startsWith(prefix));
+    if(match>=0)begin=match;
+    else if(lead<0)return null;
+  }
+  const chosen=rows.slice(begin);
+  if(!ctx.prefix&&compact(chosen[0]?.text).length>=70)ctx.prefix=chosen[0].text.slice(0,180);
+  const answers=[],media=[],emphasis=[];
+  for(const {row,text,parts,emphasis:bold} of chosen){
+    for(const m of parts)media.push({...m,index:answers.length,row});
+    answers.push(text);emphasis.push(bold);
+  }
+  return {answers,media,stopped,emphasis,fallback:lead<0};
+}
+
+const roomMime={
+  'video/mp4':'mp4','video/quicktime':'mov','video/webm':'webm','image/jpeg':'jpg','image/png':'png',
+  'image/gif':'gif','image/webp':'webp','image/avif':'avif','audio/mpeg':'mp3','audio/mp4':'m4a',
+  'audio/aac':'aac','audio/ogg':'ogg','audio/flac':'flac','audio/wav':'wav','audio/x-wav':'wav',
+  'application/pdf':'pdf','application/zip':'zip','text/plain':'txt','text/csv':'csv','application/json':'json'
+};
+async function streamRoomFile(ctx,m,src,valid){
+  const url=new URL(src,location.href),limit=512*1048576;
+  if(!['https:','blob:','data:'].includes(url.protocol)||!valid())return;
+  const ctrl=new AbortController();
+  ctx.transfer=ctrl;
+  let key,timer;
+  const arm=()=>{clearTimeout(timer);timer=setTimeout(()=>ctrl.abort(),30000);};
+  const call=(op,args)=>ipcRenderer.invoke('room:chunk',op,args);
+  try{
+    arm();
+    const r=await fetch(url,{credentials:'same-origin',signal:ctrl.signal,cache:'no-store'});
+    const type=(r.headers.get('content-type')||'').split(';')[0].toLowerCase().trim();
+    const hint=(m.part.getAttribute('download')||m.part.innerText||url.pathname).trim().match(/\.([a-z0-9]{2,5})$/i)?.[1]?.toLowerCase();
+    const ext=roomMime[type]||((!type||/octet-stream|officedocument/.test(type))&&(hint||(m.kind==='video'?'mp4':'')));
+    const total=r.headers.get('content-encoding')?0:Number(r.headers.get('content-length'))||0;
+    const range=r.headers.get('content-range')?.match(/^bytes 0-(\d+)\/(\d+)$/i);
+    if(!r.ok||r.status===202||!r.body||total>limit||!ext||!valid()||
+       (r.status===206&&(!range||Number(range[1])+1!==Number(range[2]))))return;
+    if(m.kind!=='file'&&!({img:/^(png|webp|gif|jpg|avif)$/,video:/^(mp4|webm|mov)$/,audio:/^(mp3|m4a|wav|aac|ogg|flac)$/})[m.kind]?.test(ext))return;
+    key=await call('begin',{ext,size:total});if(!key)return;
+    const reader=r.body.getReader(),buffer=new Uint8Array(512*1024);
+    let size=0,n=0;
+    async function flush(){
+      const written=await call('append',{key,offset:size,block:buffer.slice(0,n).buffer});
+      if(written!==size+n)throw Error('本地暂存失败');
+      size=written;n=0;
+    }
+    while(valid()){
+      arm();
+      const {done,value}=await reader.read();
+      if(done){
+        if(n)await flush();
+        if(!valid()||!size||(total&&total!==size))return;
+        const result=await call('finish',{key});key=null;return result;
+      }
+      if(size+n+value.length>limit)return;
+      for(let i=0;i<value.length;){
+        const step=Math.min(value.length-i,buffer.length-n);
+        buffer.set(value.subarray(i,i+step),n);i+=step;n+=step;
+        if(n===buffer.length)await flush();
+      }
+    }
+  }finally{
+    clearTimeout(timer);ctrl.abort();
+    if(ctx.transfer===ctrl)ctx.transfer=null;
+    if(key)await call('abort',{key}).catch(()=>{});
+  }
+}
+
+// A fresh read-only page may open at an old scroll offset. First give
+// the newest messages a chance to mount, then search older pages. Do not
+// scroll a page the user opened or interacted with.
+function roomHistoryStep(ctx){
+  if(roomNative||roomAction||ctx.page)return;
+  if(!ctx.atTail){
+    const row=[...document.querySelectorAll(USER_TURN+','+REPLY)].reverse().find(r=>
+      !outsideRoom(r)&&!r.closest(ROOM_IGNORE)&&isVisible(r));
+    if(!row)return;
+    ctx.atTail=true;
+    for(let node=row.parentElement;node;node=node.parentElement){
+      if(node.scrollHeight>node.clientHeight+8&&node.clientHeight>=100&&
+          (/auto|scroll|overlay/.test(getComputedStyle(node).overflowY)||node===document.scrollingElement)){
+        const top=getComputedStyle(node).flexDirection==='column-reverse'?0:node.scrollHeight;
+        node.scrollTo({top,behavior:'instant'});break;
+      }
+    }
+  }else previousMessagePage();
+}
+let roomNative=false,roomAction=0;
+ipcRenderer.on('host:room-visible',(_,flag)=>{roomNative=!!flag;if(flag)roomAction++;});
+for(const type of ['pointerdown','keydown','wheel'])document.addEventListener(type,e=>{
+  if(e.isTrusted)roomAction++;
+},{capture:true,passive:true});
+function roomPairKey(pair){
+  return pair?JSON.stringify([pair.answers,pair.emphasis,pair.media.map(m=>[m.index,m.kind,m.src])]):'';
+}
+async function roomParts(ctx,pair){
+  const parts=[];
+  for(const m of pair.media.slice(0,12)){
+    const index=m.index,token=m.src||m.part,part=m.part;
+    if(ctx!==chatWatch)break;
+    const still=()=>ctx===chatWatch&&part.isConnected&&m.row.contains(part);
+    let saved=ctx.cache.get(token);
+    const identity=m.src||attrOf(part.closest(attrSelector(MESSAGE_ID)),MESSAGE_ID)||part.getAttribute('data-hatch-thread-media');
+    const ref=identity?await pictureDigest(new TextEncoder().encode([ctx.id,ctx.turn,index,parts.length,m.kind,identity].join('/'))):'';
+    if(!saved&&ref&&ctx.existing.some(o=>o.ref===ref&&o.index===index)){
+      const prev=ctx.existing.find(o=>o.ref===ref&&o.index===index);
+      if(await ipcRenderer.invoke('room:chunk','exists',{file:prev.file,size:prev.size}).catch(()=>false))saved=prev;
+    }
+    const read=async(sources,valid)=>{
+      for(const src of sources.slice(0,5)){
+        if(!valid()||saved)break;
+        try{saved=await streamRoomFile(ctx,m,src,valid);}catch{}
+      }
+    };
+    await read(m.sources,still);
+    // A lazy Muse card may have only a poster. Inspect only its own newly
+    // mounted viewer. Never operate the user's native page or select an old player.
+    if(!saved&&still()&&m.kind==='video'&&!ctx.probe&&!roomNative&&!overlayPlayers().length&&
+        part.matches(CARD_SELECTOR+','+MEDIA_SELECTOR)&&!document.querySelector('dialog[open]')){
+      const seq=roomAction,trigger=previewTrigger(part,ctx.retries),before=new Set(overlayPlayers());
+      let viewer;
+      if(trigger&&roomPairKey(pairedMessages(ctx))===roomPairKey(pair)){
+        try{
+          clickEl(trigger);
+          const until=Date.now()+14000;
+          const valid=()=>still()&&!roomNative&&seq===roomAction;
+          while(valid()&&Date.now()<until&&!saved){
+            await sleep(320);
+            if(!valid())break;
+            viewer=viewer||newViewer(before);
+            if(!viewer)continue;
+            if(!viewer.isConnected||viewer.querySelectorAll('video').length>1)break;
+            const sources=cardMediaUrls(viewer);
+            if(!sources.length)continue;
+            await read(sources,()=>valid()&&viewer.isConnected&&overlayPlayers().includes(viewer));
+            break;
+          }
+        }finally{
+          if(viewer?.isConnected&&!roomNative&&seq===roomAction&&ctx===chatWatch)
+            await closeVideoViewer(viewer,state.token).catch(()=>{});
+        }
+      }
+    }
+    if(saved){
+      ctx.cache.set(token,saved);
+      parts.push({index,...saved,ref});
+    }else parts.push({index,kind:m.kind,pending:true});
+  }
+  return parts;
+}
+
+// A transfer belongs to one webview + dialog + turn. Never send paths to the page.
+const roomOrigin=()=>['https://muse.ai','https://www.muse.ai'].includes(location.origin);
+const roomKeys=(id,turn)=>[id,turn].every(k=>typeof k==='string'&&/^[a-f0-9-]{36}$/.test(k));
+let roomTransfer;
+ipcRenderer.on('host:room-file',(_,data)=>{
+  const {id,turn,index,offset,chunk}=data||{};
+  if(!roomOrigin()||!roomKeys(id,turn)||!Number.isSafeInteger(index)||index<0||
+    !(chunk instanceof ArrayBuffer)||chunk.byteLength>1048576||!chunk.byteLength)return;
+  if(roomTransfer?.turn!==turn||roomTransfer.id!==id)roomTransfer={turn,id,parts:new Map(),size:0};
+  const transfer=roomTransfer, file=transfer.parts.get(index)||{size:0,blocks:[]};
+  if(offset!==file.size||transfer.size+chunk.byteLength>256*1048576){roomTransfer=null;return;}
+  transfer.size+=chunk.byteLength;
+  file.size+=chunk.byteLength;
+  file.blocks.push(chunk);
+  transfer.parts.set(index,file);
+});
+function roomFiles({id,turn,files=[]}){
+  const transfer=roomTransfer;roomTransfer=null;
+  return files.map((f,i)=>{
+    const part=transfer?.turn===turn&&transfer.id===id?transfer.parts.get(i):null;
+    if(!f.name||/[\/\\\0]/.test(f.name)||(part?.size||0)!==f.size)throw Error('附件传输不完整，请重新选择文件');
+    return new File(part?.blocks||[],f.name,{type:f.type,lastModified:f.lastModified});
+  });
+}
+function roomEditor(){
+  const scope='[data-hatch-composer-chrome],[data-testid*="composer" i]:not(textarea):not([contenteditable]):not([role=textbox]),[data-hatch-composer],form';
+  const editors=[];
+  for(const input of document.querySelectorAll('textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],[role=textbox]')){
+    if(!isVisible(input)||!isEnabled(input)||input.readOnly||input.getAttribute('aria-readonly')==='true'||
+        input.closest('aside,nav,[role=search],[inert],[aria-hidden=true],'+USER_TURN+','+REPLY)||
+        (!input.matches('textarea')&&(!input.isContentEditable||input.parentElement.isContentEditable)))continue;
+    const hint=['aria-label','placeholder','data-placeholder','data-testid'].map(k=>input.getAttribute(k)).join(' ');
+    if(/搜索|查找|search|rename|重命名/i.test(hint))continue;
+    let root=input.parentElement.closest(scope);
+    if(!root?.matches('[data-hatch-composer-chrome],[data-hatch-composer]')&&
+        !/消息|訊息|message|ask muse|询问|发给|メッセージ|composer|给 muse/i.test(hint)&&
+        !root?.matches('[data-testid*="composer" i]'))continue;
+    root=input.closest('[data-hatch-composer-chrome]')||root;
+    if(!root){
+      root=input.parentElement;
+      for(let i=0;i<3&&root.parentElement&&!root.matches('main,body')&&!root.querySelector('button,[role=button]');i++)root=root.parentElement;
+    }
+    if(!root.matches('body,html')&&!root.querySelector('input[type=password]'))editors.push({input,root});
+  }
+  return editors.length===1?editors[0]:null;
+}
+function roomButton(root){
+  const eligible=[...root.querySelectorAll('button,[role=button],input[type=submit]')].filter(b=>{
+    if(!isVisible(b)||!isEnabled(b)||b.closest('[aria-disabled=true],[inert],'+REPLY+','+USER_TURN)||
+       b.matches(':disabled')||getComputedStyle(b).pointerEvents==='none')return false;
+    const key=[b.dataset.testid,b.getAttribute('data-pel-click')].join(' ');
+    if(/cancel|stop|resend|retry|voice/i.test(key))return false;
+    return /composer[-_].*send|chat_send_(?:message|click)|send-message-button/i.test(key)||
+       [b.getAttribute('aria-label'),b.title,b.innerText,b.value].some(label=>
+        /^(?:发送(?:消息)?|發送(?:訊息)?|傳送|send(?: message)?|送信|メッセージを送信)(?:\s*[(（].+)?$/i.test((label||'').trim()));
+  });
+  return eligible.length===1?eligible[0]:null;
+}
+const roomValue=input=>(input.matches('textarea')?input.value:input.innerText||input.textContent||'').replace(/\r\n?/g,'\n');
+function roomWrite(input,message){
+  if(input.matches('textarea'))return setInputValue(input,message);
+  input.focus({preventScroll:true});
+  if(roomValue(input).trim())return;
+  const selection=getSelection();
+  selection.selectAllChildren(input);
+  if(!document.execCommand('insertText',false,message)&&!roomValue(input).trim()){
+    input.textContent=message;
+    input.dispatchEvent(new InputEvent('input',{inputType:'insertText',data:message,bubbles:true,composed:true}));
+  }
+}
+function roomCount(root){
+  const count=selector=>[...root.querySelectorAll(selector)].filter(isVisible).length;
+  return Math.max(count('[data-pel-click="chat_remove_attachment_click"],button[aria-label="移除附件"],button[aria-label="Remove attachment" i],button[aria-label="移除"]'),
+    count('[data-hatch-attachment],[data-attachment-id],[data-testid="attachment-preview"]'));
+}
+function roomUpload(root,input,files){
+  const dt=new DataTransfer();
+  files.forEach(f=>dt.items.add(f));
+  const pickers=[...root.querySelectorAll('input[type=file]:not(:disabled)')];
+  const matches=pickers.filter(p=>(files.length===1||p.multiple)&&files.every(f=>!p.accept||p.accept.split(',').some(token=>{
+    const accept=token.trim().toLowerCase();
+    return accept==='*/*'||accept==='*'||(accept.startsWith('.')?f.name.toLowerCase().endsWith(accept):
+      accept.endsWith('/*')?f.type.startsWith(accept.slice(0,-1)):f.type===accept);
+  })));
+  if(matches.length){
+    const picker=matches[0];
+    picker.files=dt.files;
+    picker.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+    picker.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
+  }else{
+    // Sites with an on-demand picker expose the same action through the drop zone.
+    for(const type of ['dragenter','dragover','drop'])input.dispatchEvent(new DragEvent(type,{bubbles:true,cancelable:true,composed:true,dataTransfer:dt}));
+  }
+}
+// A user may explicitly confirm the currently visible native page for an
+// end-only request. Pin it to this document, original account guest and
+// last outgoing row. A reload or navigation cannot replay this permission.
+function roomPageAnchor(){
+  return [...document.querySelectorAll(USER_TURN+','+BUBBLE)].reverse().find(row=>
+    !outsideRoom(row)&&!row.closest(NO_READ+','+ASSISTANT)&&isVisible(row))||null;
+}
+function currentRoomPage(ctx){
+  const p=ctx.page;
+  return !!p&&roomNative&&p.href===location.href&&p.action===roomAction&&p.anchor===roomPageAnchor()&&
+    p.anchor?.isConnected&&p.text===p.anchor.textContent&&Date.now()-p.at<30000;
+}
+ipcRenderer.on('host:room-check-page',(_,v)=>{
+  const prev=chatWatch;
+  if(!roomNative||!prev?.ending||prev.id!==v?.id||prev.turn!==v?.turn||!roomKeys(v.id,v.key))return;
+  const anchor=roomPageAnchor();
+  prev.pageCheck=anchor&&roomEditor()&&!roomMessage(prev.id,prev.turn)?
+    {anchor,text:anchor.textContent,action:roomAction,href:location.href,key:v.key,at:Date.now()}:null;
+  send('guest:room',{id:prev.id,turn:prev.turn,pageChecked:v.key,ok:!!prev.pageCheck});
+});
+async function submitRoom(ctx,message,files,report){
+  const start=Date.now();
+  let reason='未找到可用的输入框，请在原界面检查登录或弹窗',notice='',last,readyAt=0,uploadAt=0,writes=0,clicked=false;
+  const tell=text=>{if(text!==notice){notice=text;report({notice});}};
+  const edited=e=>{if(e.isTrusted&&e.target.closest?.('textarea,[contenteditable],input[type=file]'))ctx.manual=true;};
+  document.addEventListener('beforeinput',edited,true);
+  document.addEventListener('change',edited,true);
+  try{
+    while(ctx===chatWatch&&Date.now()-(uploadAt||start)<(uploadAt?90000:45000)){
+      if(pairedMessages(ctx))return true;
+      if(ctx.manual)throw Error('检测到原界面正在编辑，已停止自动发送');
+      if(ctx.page&&!currentRoomPage(ctx))throw Error('原界面已改变，请重新核对');
+      if(ctx.ending&&ctx.parent&&!ctx.page){
+        if(!roomMessage(ctx.id,ctx.parent)){
+          if(!roomNative&&(!ctx.searched||Date.now()-ctx.searched>1000)){ctx.searched=Date.now();roomHistoryStep(ctx);}
+          reason='未定位本组原消息，请在原界面找到本组后重试';
+          tell('正在定位本组原消息…');await sleep(240);continue;
+        }
+      }
+      const editor=roomEditor();
+      if(!editor||agentStopButton()){
+        last=null;
+        if(!editor&&['login','picker'].includes(modeNow()))throw Error('请先在原界面完成登录');
+        if(!editor)reason='未找到可用的输入框，请在原界面检查登录或弹窗';
+        else reason='Muse 仍在回复上一条消息，未打断';
+        tell(editor?'等待上一条回复结束…':'正在等待 Muse 加载输入框…');
+      }else{
+        const {input,root}=editor, now=Date.now(), draft=roomValue(input), count=roomCount(root);
+        const same=draft.trimEnd()===message.trimEnd();
+        reason='输入框未稳定，消息没有发送';
+        if(draft.trim()&&!same)throw Error('原界面有其他草稿，未覆盖');
+        if((!uploadAt&&count)||count>files.length)throw Error('原界面有其他附件，请先核对');
+        if(input!==last){last=input;readyAt=now;}
+        const busy=[...root.querySelectorAll('[role=progressbar],[aria-busy=true],[data-uploading=true]')].some(isVisible);
+        if(busy&&!uploadAt)tell('正在等待输入区加载完成…');
+        if(uploadAt&&[...root.querySelectorAll('[data-upload-error],[data-upload-status=error],[data-upload-status=failed]')].some(isVisible))
+          throw Error('Muse 未接收附件，请在原界面检查大小或格式');
+        if(uploadAt&&(count!==files.length||busy)){
+          reason='附件未就绪（'+count+'/'+files.length+'），请在原界面检查格式和上传状态';
+          tell('正在核对附件 '+count+' / '+files.length+'…');
+          if([...root.querySelectorAll('[role=alert],[data-upload-error]')].some(isVisible)||(!count&&now-uploadAt>12500&&!busy))throw Error(reason);
+          readyAt=now;
+        }else if(now-readyAt>=450&&!busy){
+          if(files.length&&!uploadAt){
+            tell('正在上传 '+files.length+' 个附件…');uploadAt=now;readyAt=now;
+            roomUpload(root,input,files);
+          }else if(!same){
+            if(writes>=3)throw Error('输入框被页面重置，请打开原界面检查');
+            tell('正在填写并核对消息…');writes++;readyAt=now;
+            // Only restore an empty editor before the first click, never resubmit.
+            document.removeEventListener('beforeinput',edited,true);
+            try{roomWrite(input,message);}finally{document.addEventListener('beforeinput',edited,true);}
+          }else{
+            reason='消息已填入，但发送按钮不可用，请检查原界面';
+            const button=roomButton(root);
+            if(button){
+              clicked=true;button.click();return true;
+            }
+            tell('等待 Muse 启用发送按钮…');
+          }
+        }
+      }
+      await sleep(160);
+    }
+    throw Error(reason);
+  }catch(err){
+    if(clicked)return true;
+    if(ctx===chatWatch){
+      const visibleEditor=roomEditor();
+      // Do not leave the internal wrapper in the user's native draft after
+      // a pre-click failure. Never touch a changed draft or pending upload.
+      if(writes&&!ctx.manual&&!uploadAt&&(!ctx.page||ctx.page.href===location.href)&&visibleEditor?.input.matches('textarea')&&
+          roomValue(visibleEditor.input)===message)setInputValue(visibleEditor.input,'');
+      report({unsent:err.message||'输入框或附件未就绪，请打开原界面查看'});
+    }
+    return false;
+  }finally{
+    document.removeEventListener('beforeinput',edited,true);
+    document.removeEventListener('change',edited,true);
+  }
+}
+
+// Preflight only; no files, text or click permission have been transferred.
+ipcRenderer.on('host:room-prepare',(_,v)=>{
+  if(!roomOrigin()||!roomKeys(v?.id,v?.turn)||chatWatch||!Number.isSafeInteger(v.epoch))return;
+  const {id,turn,epoch}=v,started=Date.now();
+  const check=()=>{
+    if(chatWatch||!roomOrigin())return;
+    const elapsed=Date.now()-started;
+    const ready=!!roomEditor()||['login','picker'].includes(modeNow());
+    if(!ready&&elapsed<11000)return setTimeout(check,250);
+    const stalled=!ready&&emptyMuseShell();
+    send('guest:room',{id,turn,prepared:true,epoch,stalled});
+  };
+  check();
+});
+
+ipcRenderer.on('host:room',async(_,payload)=>{
+  if(!roomOrigin())return;
+  const {id,turn,text}=payload||{};
+  if(!roomKeys(id,turn)||payload.probe&&(text!==null||payload.files?.length||payload.pageKey))return;
+  if(chatWatch?.turn===turn&&typeof text==='string')return;
+  const before=chatWatch;
+  before?.transfer?.abort();
+  const ctx=chatWatch={id,turn,prefix:typeof text==='string'?'':String(payload.prefix||'').slice(0,180),start:'【创作对话·'+id+'】',end:'【对话正文结束·'+turn+'】',header:'【对话回复·'+turn+'】'};
+  ctx.cache=new Map();ctx.retries=0;ctx.probe=!!payload.probe;
+  ctx.existing=Array.isArray(payload.existing)?payload.existing:[];
+  if(payload.ending===true){
+    if((payload.parent&&!roomKeys(id,payload.parent))||payload.files?.length)return;
+    ctx.ending=true;ctx.parent=payload.parent;ctx.header='【对话结束确认·'+turn+'】';
+  }
+  const report=data=>{if(ctx===chatWatch)send('guest:room',{id,turn,...data});};
+  if(payload.pageKey){
+    if(ctx.ending&&before?.ending&&before.id===id&&before.pageCheck?.key===payload.pageKey)ctx.page=before.pageCheck;
+    if(!currentRoomPage(ctx)){
+      report({unsent:'页面已变更或确认超时，未发送结束消息',checked:true});
+      return;
+    }
+  }
+  if(typeof text==='string'&&(text.trim()||payload.files?.length)){
+    const message=ctx.ending?[ctx.start,
+      '用户现在结束本组创作对话。仅关闭上述编号的上下文；如本组不存在，只确认该编号已结束。不要执行原任务，不影响其他对话，不取消已提交的生成。',
+      '请仅回复下面这一行确认结束，不要添加其他内容：',ctx.header,ctx.end].join('\n'):
+      [ctx.start,'仅处理本组对话，不引用其他会话，不代为切换或释放账号。',
+      '本轮每次回复（含进度、最终答复）首行都写 '+ctx.header+'，下一行起正常回答。文件请紧跟本轮回复发出。','【本轮用户消息】',text,ctx.end].join('\n').replace(/\r\n?/g,'\n');
+    let files;
+    try{files=roomFiles(payload);}catch(e){return report({unsent:e.message});}
+    const clicked=await submitRoom(ctx,message,files,report);
+    if(ctx!==chatWatch||(!clicked&&!ctx.ending))return;
+    files=null;
+    if(clicked)report({notice:ctx.ending?'正在确认结束消息是否送达…':'已点击发送，正在确认本轮消息…',checked:true});
+    else ctx.notSent=true;
+  }
+  let key='',changed=0,notice='',stable='',nextTry=0;
+  const start=Date.now();
+  while(ctx===chatWatch){
+    let pair;
+    try{pair=pairedMessages(ctx);}
+    catch{
+      if(!ctx.readError){ctx.readError=true;report({checked:true,notice:'消息区正在更新，正在重新读取…'});}
+      await sleep(800);continue;
+    }
+    const now=Date.now();
+    // Only page back in our own background view when recovering history.
+    if(!pair&&!stable&&(ctx.ending||text===null)&&!roomNative&&!roomAction&&
+       now-start>850&&now-start<24000&&now-(ctx.scrolled||0)>1300){
+      ctx.scrolled=now;roomHistoryStep(ctx);
+    }
+    if(ctx.ending){
+      // The same receipt may be mounted twice while swapping a streaming row.
+      const exact=pair?.answers.length>0&&pair.answers.every(a=>a===ctx.header)&&!pair.fallback;
+      if(!exact)changed=0;
+      else if(!changed)changed=now;
+      // A global stop button may outlive the acknowledgement. A precise
+      // matching receipt must still remain unchanged for a longer interval.
+      else if(now-changed>=(!pair.stopped&&agentStopButton()?4200:1200)){report({endAck:ctx.header});break;}
+      // Never infer delivery from a click or from a generic "已结束".
+      // Distinguish the original, the outbound close and its bound receipt.
+      const parent=ctx.parent&&roomMessage(id,ctx.parent);
+      if(pair)ctx.seenClose=true;
+      const locating=now-start<6500&&!ctx.notSent;
+      const phase=pair?'receipt':ctx.seenClose?'lost':parent?'no-request':locating?'locating':'missing';
+      const retry=phase==='missing'||(phase==='no-request'&&!locating)||phase==='lost'||(phase==='receipt'&&now-start>24000);
+      const status=phase==='receipt'?(retry?'已找到结束消息，暂未收到匹配回执':'等待 Muse 确认结束…'):
+        phase==='missing'?'本页未找到本组原消息或结束请求，请先核对原界面':
+        phase==='lost'?'结束消息曾出现，当前页面已切换，请返回原会话核对':
+        phase==='no-request'?(locating?'已定位原消息，正在查找结束请求…':'已找到原消息，未找到结束请求，可重新请求结束'):
+        '正在查找原消息和结束请求…';
+      if(status!==notice){notice=status;report({phase,notice:status,checked:true,delayed:retry});}
+      await sleep(450);continue;
+    }
+    if(pair?.answers.length){
+      const next=roomPairKey(pair);
+      if(key!==next){
+        key=next;changed=now;ctx.retries=0;nextTry=0;notice='';
+        if(!pair.fallback&&!stable)report({answers:pair.answers,emphasis:pair.emphasis,done:false});
+      }
+      // Stable means input can resume, not that the assistant has finished
+      // all work. Keep the latest exchange alive and emit changed snapshots only.
+      const ready=now-changed>=(pair.fallback?2100:1200)&&(pair.stopped||!agentStopButton());
+      if(ready&&(stable!==key||nextTry&&now>=nextTry)){
+        if(pair.media.length)report({answers:pair.answers,emphasis:pair.emphasis,receiving:true,done:false});
+        let parts;
+        try{parts=await roomParts(ctx,pair);}
+        catch{parts=pair.media.map(m=>({index:m.index,kind:m.kind,pending:true}));}
+        if(ctx!==chatWatch)return;
+        if(pair.media.length&&roomPairKey(pairedMessages(ctx))!==key){
+          report({interrupted:true});await sleep(400);continue;
+        }
+        stable=key;
+        const missing=parts.some(p=>p.pending);
+        nextTry=missing&&ctx.retries<3?Date.now()+[3500,9000,25000][ctx.retries++]:0;
+        if(!ctx.prefix&&pair.answers[0])ctx.prefix=pair.answers[0].slice(0,180);
+        report({answers:pair.answers,emphasis:pair.emphasis,parts,done:true,missing,retrying:!!nextTry});
+        if(pair.stopped&&!nextTry&&(!pair.media.length||!missing))break;
+      }
+    }else if(!stable){
+      const status=pair?.stopped?'已有其他对话，未合并无法确认的回复':now-start>45000?'暂无可确认的本轮回复，仍在核对，不会重发':pair?'已定位本轮消息，等待 Muse 回复…':now-start>8000?'本页未找到本轮消息，请核对原界面，不会自动重发':'正在定位本轮消息…';
+      if(status!==notice){report({notice:status});notice=status;}
+    }
+    await sleep(stable&&stable===key?1800:now-start>60000?1200:360);
+  }
+});
+
+// Start after all guest handlers and room state have been initialized.
 boot();

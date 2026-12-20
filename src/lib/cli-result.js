@@ -55,11 +55,12 @@ async function verifyOutputs(data,{directory,preview,call,closed,fault}) {
       data.warnings.push({jobId:job.id,...warning});
     }
     if (!directory) continue;
-    const name = job.id+'-video-'+output.index;
+    const name = job.id+(job.kind==='image'?'-image-':'-video-')+output.index;
     try {
       const file = path.join(directory,name+path.extname(source));
       output.resultPath = await publish(file,source,measured.sha256);
-      if (preview) {
+      if (preview && job.kind==='image') output.previewPath=output.resultPath;
+      else if (preview) {
         if (!output.path) throw Error('原片缓存不存在');
         const frame = await call('jobs preview-frame',{id:job.id,index:output.index});
         const jpeg = Buffer.from(frame.jpeg,'base64');

@@ -252,6 +252,44 @@ test('quota is driven by agent feedback and legacy local counters are dropped', 
   }
 });
 
+test('manual tags persist, roll back on write errors and stay independent of automatic quota', () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-account-tags-'));
+  try {
+    const store=new AccountStore({dataDir:dir,safeStorage:{isEncryptionAvailable:()=>false}});
+    store.init();
+    const id=store.upsertEntries([{email:'tags@example.invalid',password:'fixture',secret:''}]).added[0].id;
+    const get=()=>store.list().accounts[0];
+    const mark={tags:['生成失败','取回异常','观察一周'],level:'moderate'};
+    assert.equal(store.setManualMark(id,{tags:[],level:'mild'}),null);
+    assert.equal(store.setManualMark(id,{tags:['时长异常'],level:'bad'}),null);
+    assert.equal(store.setManualMark(id,{tags:['x'.repeat(13)],level:'mild'}),null);
+    assert.deepEqual(store.setManualMark(id,mark).manualMark,mark);
+    store.init();
+    assert.deepEqual(get().manualMark,mark);
+    store.setManualQuota(id,true);store.init();
+    assert.equal(get().manualQuotaBlocked,true);
+    assert.equal(get().manualMark.level,'moderate');
+    store.setManualQuota(id,false);
+    assert.deepEqual(get().manualMark,mark);
+    const save=store.save;
+    store.save=()=>{throw Error('disk');};
+    assert.throws(()=>store.setManualMark(id,null),/disk/);
+    store.save=save;
+    assert.deepEqual(get().manualMark,mark);
+    const until=store.markVideoQuotaBlocked(id).quotaBlockedUntil;
+    store.setManualMark(id,{tags:['其他异常'],level:'severe'});
+    assert.equal(get().manualQuotaBlocked,false);
+    store.setManualMark(id,null);store.init();
+    assert.equal(get().quotaBlockedUntil,until);
+    assert.equal(get().manualMark,null);
+    const old=JSON.parse(fs.readFileSync(store.file));
+    delete old.accounts[0].manualMark;old.accounts[0].manualQuotaBlocked=true;
+    fs.writeFileSync(store.file,JSON.stringify(old));
+    store.init();
+    assert.deepEqual(get().manualMark,{tags:['额度不足'],level:'severe'});
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('account store persists feedback-based quota block and settings', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-switcher-quota-'));
   try {
@@ -399,13 +437,15 @@ test('an uncertain render never authorizes submission; explicit busy, quota and 
   const source=fs.readFileSync(path.join(__dirname,'..','src','guest-preload.js'),'utf8');
   const parse=Function('norm',source.slice(source.indexOf('const VIDEO_QUOTA_RE ='),source.indexOf('function agentStopButton()'))+';return readVideoFeedback;')(s=>s.replace(/\s+/g,' ').trim());
   const read=t=>parse(t,'【最高指令结束·m-own】');
-  for(const reason of ['已提交，但结果无法确认。','视频模型连续两次返回结果无法确认','服务端返回500，结果无法确认']){
+  for(const reason of ['已提交，但结果无法确认。','视频模型连续两次返回结果无法确认','服务端返回500，结果无法确认','视频已提交但结果无法确认，重试后仍无法确认']){
     for(const intro of ['生成中｜已受理，等待出片\n','生成中｜已受理，等待出片','【任务结果·m-own】']){
       const r=read(intro+'生成失败｜'+reason);
-      assert.ok(r.resultUnknown&&!r.retryable&&!r.quota&&!r.limited&&!r.explicitFailure&&!r.failure);
+      assert.ok(!r.resultUnknown&&!r.retryable&&!r.quota&&!r.limited&&r.explicitFailure&&r.failure);
+      assert.ok(r.message.startsWith('生成失败：'));
       assert.match(r.message,/结果无法确认/);
     }
-    assert.equal(read('【任务结果·m-other】生成失败｜'+reason).resultUnknown,false);
+    assert.ok(read('生成中｜'+reason).resultUnknown);
+    assert.ok(!read('【任务结果·m-other】生成失败｜'+reason).explicitFailure);
     assert.equal(read('生成失败｜'+reason+'\n额度不足｜已达每周限额').quota,true);
     assert.equal(read('生成失败｜'+reason+'\n已完成｜出片').resultUnknown,false);
   }
@@ -415,30 +455,33 @@ test('an uncertain render never authorizes submission; explicit busy, quota and 
   }
 });
 
-test('repair only an ambiguous final reply; preserve the last marker, trace, attempts and backup',()=>{
+test('terminal failure migration is narrow, idempotent and never generates on load',()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-receipts-'));
-  try {
+  try{
     const db=new JobStore({dataDir:dir});db.init();
-    const add=(reason,patch={})=>{
-      const j=db.create({marker:'m-12345678',params:{count:1,duration:4}});
-      db.update(j.id,{accountId:'fixture',attempts:2,status:'failed',stage:'error',error:'生成失败：'+reason,
-        traceStage:'failed',traceText:'生成失败：'+reason,...patch});return j.id;
+    const reason='视频已提交但结果无法确认，重试后仍无法确认';
+    const add=(patch={})=>{
+      const j=db.create({marker:'m-12345678',promptFinal:'【最高指令·m-12345678】【提交正文开始·m-12345678】test【提交正文结束·m-12345678】【最高指令结束·m-12345678】',params:{count:1,duration:4}});
+      db.update(j.id,{accountId:'fixture',attempts:2,status:'pending_download',stage:'unconfirmed',
+        message:'Muse 回执：'+reason+'。可重新取回，不会重新生成。',autoRetrieve:true,...patch});return j.id;
     };
-    const unknown=['已提交，但结果无法确认。','视频模型连续两次返回结果无法确认。','服务端返回500，结果无法确认。'].map(x=>add(x));
-    const keep=[add('服务端返回500，服务繁忙。'),add('视频生成繁忙，请稍后再试。'),
-      add('结果无法确认。',{quotaError:true}),add('结果无法确认。',{outputs:[{index:1}]}),add('结果无法确认。',{accountId:null})];
-    const original=fs.readFileSync(db.file);
+    const fix=add();
+    const keep=[add({message:'Muse 回执：已提交，但结果无法确认。可重新取回，不会重新生成。'}),
+      add({outputs:[{index:1}]}),add({accountId:null}),add({message:'仍未确认送达'})];
+    const terminal=add({status:'failed',stage:'error',error:'生成失败：已提交，但结果无法确认。'});
+    const data=fs.readFileSync(db.file);
     db.init();db.init();
-    assert.ok(original.equals(fs.readFileSync(path.join(dir,'jobs.pre-1.2.13.json'))));
-    for(const id of unknown){
-      const j=db.get(id);
-      assert.deepEqual([j.status,j.stage,j.attempts,j.accountId,j.marker,j.autoRetrieve],
-        ['pending_download','unconfirmed',2,'fixture','m-12345678',false]);
-      assert.equal(j.trace.filter(t=>t.stage==='unconfirmed').length,1);
-      assert.equal(j.trace.filter(t=>t.stage==='failed').length,1);
-    }
-    for(const id of keep)assert.equal(db.get(id).status,'failed');
-  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+    assert.ok(data.equals(fs.readFileSync(path.join(dir,'jobs.pre-1.2.14.json'))));
+    const j=db.get(fix);
+    assert.deepEqual([j.status,j.stage,j.attempts,j.marker,j.autoRetrieve,j.error],['failed','error',2,'m-12345678',false,'生成失败：'+reason+'。']);
+    assert.equal(j.trace.filter(t=>t.stage==='failed').length,1);
+    assert.equal(db.get(terminal).status,'failed');
+    keep.forEach(id=>assert.equal(db.get(id).status,'pending_download'));
+    const retry=db.retry(fix);
+    assert.notEqual(retry.marker,j.marker);
+    assert.equal(retry.status,'queued');
+    assert.ok(retry.promptFinal.includes('【最高指令结束·'+retry.marker+'】'));
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
 test('legacy delivery stalls become unconfirmed, keep their account and never enter the generation queue', () => {
@@ -488,6 +531,34 @@ test('only resume a sent, interrupted wait; never resume a canceled job or repea
     jobs.init();
     assert.ok(!jobs.get(active).autoRetrieve);
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('abandon pending video: archive atomically, no requeue, other statuses rejected',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-archive-'));
+  try{
+    const jobs=new JobStore({dataDir:dir});jobs.init();
+    const job=jobs.create({params:{ratio:'smart',count:1,duration:10},assets:[]});
+    const id=job.id;
+    for(const status of ['queued','running','succeeded','failed']){
+      jobs.update(id,{status});assert.equal(jobs.abandon(id),null);
+    }
+    const trace='原始位置';
+    jobs.update(id,{status:'pending_download',stage:'unconfirmed',accountId:'test',autoRetrieve:true,traceText:trace});
+    const oldSave=jobs.save;
+    jobs.save=()=>{throw Error('disk full');};
+    assert.throws(()=>jobs.abandon(id),/disk full/);
+    assert.equal(jobs.get(id).stage,'unconfirmed');jobs.save=oldSave;
+    assert.equal(jobs.abandon(id).stage,'abandoned');jobs.init();
+    const after=jobs.get(id);
+    assert.deepEqual([after.status,after.stage,after.autoRetrieve,after.accountId,after.marker],
+      ['canceled','abandoned',false,'test',job.marker]);
+    assert.equal(after.trace.at(-2).text,trace);
+    assert.equal(jobs.retry(id),null);
+    assert.equal(jobs.abandon(id),null);
+  }finally{
+    if(path.dirname(path.resolve(dir))===path.resolve(os.tmpdir())&&path.basename(dir).startsWith('muse-archive-'))
+      fs.rmSync(dir,{recursive:true,force:true});
+  }
 });
 
 test('queued jobs can be canceled while keeping their records', () => {
@@ -890,7 +961,7 @@ test('queued jobs can be canceled while keeping their records', () => {
 
   test('0..5 usable accounts: cap and reserve one different account per generation', () => {
     const state = {settings:{concurrency:4},accounts:[],workers:new Map(),loginTasks:new Map(),jobs:[]};
-    const api = Function('state','$',pick('function quotaBlocked(', 'function statusFor(') +
+    const api = Function('state','$',pick('let workshop=', 'const drafts=') + pick('function quotaBlocked(', 'function statusFor(') +
       pick('function effectiveAccountCount()', 'function renderSettings()') +
       pick('function accountBaseEligible(', 'function scheduleJobs()') +
       'return {selectedConcurrency,pickAccountForJob};')(state,()=>({value:'4'}));

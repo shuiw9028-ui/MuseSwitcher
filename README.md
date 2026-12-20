@@ -1,35 +1,33 @@
 <p align="center"><img src="src/assets/icon-128.png" alt="Muse 切号台" width="76"></p>
 <h1 align="center">Muse 切号台</h1>
-<p align="center">Windows 桌面视频工坊 · 本地资产库 · Agent CLI</p>
+<p align="center">创作工坊 · 资产库 · Agent 对话 · 本地 CLI</p>
 
-在一个窗口里整理素材、提交视频任务、查看进度和保存成片。视频由 Muse 在线生成，工坊在本机管理队列、历史记录和文件。项目不包含账号和视频额度。
+在一个窗口里整理素材、制作图片和视频，或与 Muse 对话。内容由 Muse 在线生成，程序在本机管理任务、历史记录和文件，不包含账号或生成额度。
 
 ## 下载与更新
 
-打开 [**v1.2.13 发布页**](https://github.com/shuiw9028-ui/MuseSwitcher/releases/tag/v1.2.13)，按使用场景下载一个 ZIP。系统要求：Windows 10 / 11 x64。
+[**Muse 切号台 v1.4.6**](https://github.com/shuiw9028-ui/MuseSwitcher/releases/tag/v1.4.6) · Windows 10 / 11 x64。下列三个包任选其一。
 
-| 使用场景 | 下载文件 | 如何使用 |
-| --- | --- | --- |
-| 第一次使用，或旧版本不在下列范围内 | [`MuseSwitcher-Update-1.2.13-Full.zip`](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.2.13/MuseSwitcher-Update-1.2.13-Full.zip) | 解压，运行完整更新程序 |
-| 持有原版 1.1.4、1.1.14 或 1.2.6 | [`MuseSwitcher-Update-1.2.13-Delta.zip`](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.2.13/MuseSwitcher-Update-1.2.13-Delta.zip) | 解压，运行增量更新程序 |
-| 想直接从文件夹运行 | [`MuseSwitcher-1.2.13-win32-x64.zip`](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.2.13/MuseSwitcher-1.2.13-win32-x64.zip) | 完整解压后打开 `MuseSwitcher.exe` |
+| 适用情况 | 下载 |
+| --- | --- |
+| 持有原版 **1.1.4、1.1.14、1.2.6、1.2.13**，无需逐级升级 | [增量更新包 · 34.8 MB](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.4.6/MuseSwitcher-Update-1.4.6-Delta.zip) |
+| 其他版本、找不到原文件、旧文件损坏或首次使用 | [完整更新包 · 192.7 MB](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.4.6/MuseSwitcher-Update-1.4.6-Full.zip) |
+| 希望直接从目录运行，完整解压后打开 `MuseSwitcher.exe` | [免安装版 · 192.7 MB](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.4.6/MuseSwitcher-1.4.6-win32-x64.zip) |
 
-等正在生成的任务结束，完全退出旧版后再更新。增量包找不到旧版时，可选择原版程序 ZIP（非旧更新包） 或原目录里的 `MuseSwitcher.exe`。更新程序会保留旧目录，完成后从桌面快捷方式启动新版。直接运行版也使用当前 Windows 用户的数据目录。
+关闭旧版前请先等任务结束，保存草稿和附件，备份重要成品。更新程序至少需要 620 MB 可用空间。解压后运行更新程序，选择「一键更新」。未自动找到旧版时，可选择旧版原始程序 ZIP 或原目录中的 `MuseSwitcher.exe`，不要选择旧更新包。更新程序保留旧版目录，沿用本机数据，更新后从桌面快捷方式启动。
 
-发布文件未做代码签名。用 PowerShell 计算下载文件的 SHA-256，与同一版本的 `SHA256SUMS.txt` 核对：
+发布文件未做代码签名。下载后可用 PowerShell 计算 SHA-256，与 [SHA256SUMS.txt](https://github.com/shuiw9028-ui/MuseSwitcher/releases/download/v1.4.6/SHA256SUMS.txt) 中的同名文件核对：
 
 ```powershell
-Get-FileHash .\MuseSwitcher-Update-1.2.13-Full.zip -Algorithm SHA256
+Get-FileHash .\MuseSwitcher-Update-1.4.6-Delta.zip -Algorithm SHA256
 ```
 
-**1.2.13 更新**：并发上限与生成数量分开设置。工坊和 CLI 共用并发上限，Agent 只读，超限时整组拒绝。支持在展开的编辑器中管理素材，按原任务查收视频。自动模式默认关闭，结果不明时不自动重提。详见[更新记录](CHANGELOG.md)。
+## 从素材到成品
 
-## 从素材到成片
-
-1. **整理素材**：在左栏打开资产库，按项目新建文件。选材窗支持分类、多选和自定义排序。
-2. **编辑引用**：在工坊单击素材预览，拖入一个本地文件即可原位替换。拖动已有卡片时，亮边提示将插到目标的哪一侧。
-3. **提交任务**：设置画幅、时长、字幕、音乐和人物语言。同一次提交归入同一个任务组，每个账号同时只执行一个视频任务。
-4. **取回视频**：在任务组内播放、另存或查看执行记录。时长异常仍保留视频。需要复用时，点击「入库」。
+- **创作工坊**：在视频、图像和 Agent 对话之间切换。图像支持最多 10 张参考图。图像和视频分别设置并发上限，本地 CLI 遵循对应上限。
+- **素材和预览**：资产库支持拖放和粘贴。图片和视频可裁画面，音视频可裁时长，保留原件。可在同组内切换成品，右键复制图片或截取视频帧。
+- **Agent 对话**：新建和续聊都用发送按钮提交，Enter 换行。对话支持附件、文件夹和原界面定位。重新核对不重发，收到本组结束回执后才释放账号。
+- **取回状态**：区分本地预览和原图。无法确认原消息时保留待核对状态，不把其他任务的回复当作结果。待确认任务可放弃取回。
 
 ## 本地命令行
 
@@ -38,10 +36,13 @@ Get-FileHash .\MuseSwitcher-Update-1.2.13-Full.zip -Algorithm SHA256
 ```powershell
 .\muse.exe version
 .\muse.exe status --no-start
+.\muse.exe status --kind image --no-start
 .\muse.exe library files
 ```
 
 客户端「Agent 连接」可导出 CLI 操作说明。命令参数、JSON 输入、任务查询、错误码和保存路径见 [CLI.md](CLI.md)。桌面端与 CLI 使用同一份本机数据。
+
+桌面 Agent 模式是与 Muse 的对话，不是 CLI 连接。进行中的对话会独占该账号。CLI 可通过 `accounts list` 返回的 `roomSync` 查看同步阶段；`missing` 代表当前页面未找到匹配消息，不表示对话结束。
 
 ## 开发
 
@@ -54,13 +55,15 @@ npm run test:cli
 npm start
 ```
 
+本地裁剪和打包需要 Windows x64 版 FFmpeg 7.1。将环境变量 `MUSE_FFMPEG` 设为该可执行文件的绝对路径，可用本版免安装包内的 `resources\tools\ffmpeg.exe`。构建时会核对 [edit-media.js](src/lib/edit-media.js) 中指定的 SHA-256。Electron 从本地缓存或 `node_modules/electron/dist` 打包。
+
 | 命令 | 输出 |
 | --- | --- |
 | `npm run build:cli` | 本地 CLI、命令清单和使用文档 |
 | `npm run pack:local` | Windows x64 程序目录 |
 | `npm run pack` | 程序目录和可直接解压的 ZIP |
 
-[更新程序构建说明](scripts/customer-update-1.2.13/BUILD.md) 仅用于维护发行版，普通构建不需要旧版压缩包。
+[更新程序构建说明](scripts/customer-update-1.4.6/BUILD.md) 仅用于维护发行版，普通构建不需要旧版压缩包。
 
 ## 数据与许可
 

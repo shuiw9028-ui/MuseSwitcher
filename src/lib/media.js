@@ -3,7 +3,7 @@
 const videoOptions = require('./video-options');
 
 /**
- * Local storage for the video workshop: reference assets, generated videos,
+ * Local storage for the image and video workshops: assets, outputs,
  * and the persisted job queue/trace. Everything lives under the app userData
  * directory, so jobs survive restarts and nothing is uploaded by this module.
  */
@@ -28,6 +28,17 @@ for (const ext of ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus']) {
 }
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov']);
 const RATIOS = new Set(['21:9', '16:9', '4:3', '1:1', '3:4', '9:16']);
+// Draft stores the user's choice. A job also freezes the measured ratio at submission.
+function framing(p={},draft=false){
+  const r=String(p.ratio||'');
+  // Older drafts used "auto" as a parent for both modes.
+  const mode=r==='smart'||r==='reference'?r:
+    p.ratioChoice==='reference'?'reference':r==='auto'?'smart':'';
+  const source=mode==='reference'&&/^[\w-]{1,80}$/.test(p.ratioAssetId||'')?p.ratioAssetId:'';
+  const measured=/^[1-9]\d{0,4}:[1-9]\d{0,4}$/.test(r);
+  const ratio=draft&&mode?mode:RATIOS.has(r)||r==='smart'||(!draft&&measured)?r:'16:9';
+  return {ratio,...(mode?{ratioChoice:mode}:{}),...(source?{ratioAssetId:source}:{})};
+}
 const JOB_ID_RE = /^j\d{4,}$/;
 
 function cleanName(value) {
@@ -39,6 +50,22 @@ function classifyAsset(filePath) {
   const entry = EXT_TYPES.get(ext);
   if (!entry) return null;
   return { type: entry[0], mime: entry[1], ext: `.${ext}` };
+}
+
+// File pickers and extensions are hints, not proof (notably for renamed clips).
+function imageHeader(file) {
+  if(classifyAsset(file)?.type!=='image')return false;
+  const head=Buffer.alloc(64);
+  let fd;
+  try {
+    fd=fs.openSync(file,'r');
+    if(fs.readSync(fd,head,0,head.length,0)<12)return false;
+    const text=head.toString('latin1');
+    return head.subarray(0,8).toString('hex')==='89504e470d0a1a0a' ||
+      head.readUIntBE(0,3)===0xffd8ff || /^(?:GIF8[79]a|BM|RIFF....WEBP)/s.test(text) ||
+      (text.slice(4,8)==='ftyp' && /avif|avis/.test(text.slice(8)));
+  }catch{return false;}
+  finally{if(fd!=null)fs.closeSync(fd);}
 }
 
 function sanitizeOriginalName(name) {
@@ -207,6 +234,7 @@ class AssetStore {
         const sha256 = await hashFile(dest);
         if(source.expected && sha256!==source.expected) throw Error('成片与生成记录不一致');
         const record = {
+          ...(source.sourceEdit ? {sourceEdit:source.sourceEdit} : {}),
           ...(source.outputKey ? {outputKey:source.outputKey,duration:source.duration} : {}),
           id,
           type,
@@ -229,10 +257,10 @@ class AssetStore {
     if (created.length) {
       const folder=collection(this.data,destination);
       for(const record of created) this.data.assets[record.id]=record;
-      folder.ids.unshift(...created.map(a=>a.id));
+      if(!source.sourceEdit)folder.ids.unshift(...created.map(a=>a.id));
       try { this.save(); }
       catch(err) {
-        folder.ids.splice(0,created.length);
+        if(!source.sourceEdit)folder.ids.splice(0,created.length);
         for(const record of created) {
           delete this.data.assets[record.id];
           const dir=path.join(this.dir,record.id);
@@ -287,7 +315,19 @@ function compactQuotaLog(job) {
 
 // Keep the transport status compatible with 1.2.0. Rebuild quality from the
 // committed media metadata on completion and on recovery after a restart.
+const isImage = job => job.params?.kind === 'image';
+const groupCounter = job => isImage(job) ? 'nextImageGroupSeq' : 'nextGroupSeq';
+function workshopData(data, image) {
+  const key = image ? 'imageHistory' : 'history';
+  return {
+    jobs:data.jobs.filter(j => isImage(j) === image),
+    get history(){return data[key];},
+    set history(value){data[key] = value;}
+  };
+}
+
 function updateVideoQuality(job) {
+  if (isImage(job)) return;
   const expected = Number(job.params?.duration);
   const warnings = [];
   for (const output of job.outputs || []) {
@@ -315,7 +355,7 @@ class JobStore {
   constructor(options = {}) {
     this.dataDir = options.dataDir;
     this.file = path.join(this.dataDir, 'jobs.json');
-    this.data = { version: 1, nextSeq: 1, nextGroupSeq: 1, history: jobFiles.fallback(), jobs: [] };
+    this.data = { version: 1, nextSeq: 1, nextGroupSeq: 1, nextImageGroupSeq: 1, imageHistory: jobFiles.fallback(), history: jobFiles.fallback(), jobs: [] };
   }
 
   init() {
@@ -328,6 +368,8 @@ class JobStore {
             version: 1,
             nextSeq: Math.max(1, Math.floor(Number(parsed.nextSeq) || 1)),
             nextGroupSeq: Number.isSafeInteger(parsed.nextGroupSeq) && parsed.nextGroupSeq>0 ? parsed.nextGroupSeq : 1,
+            nextImageGroupSeq: Number.isSafeInteger(parsed.nextImageGroupSeq) && parsed.nextImageGroupSeq>0 ? parsed.nextImageGroupSeq : 1,
+            imageHistory: parsed.imageHistory,
             history: parsed.history,
             jobs: parsed.jobs.filter((job) => job && typeof job.id === 'string'),
           };
@@ -373,7 +415,7 @@ class JobStore {
         job.status = 'succeeded';
         job.stage = 'done';
         job.error = '';
-        job.message = `已生成 ${job.outputs.length} 个视频`;
+        job.message = isImage(job)?'已生成图片':`已生成 ${job.outputs.length} 个视频`;
         job.finishedAt = now;
         job.retrieving = false;
       }
@@ -382,13 +424,27 @@ class JobStore {
       const interrupted = job.status === 'running' && (job.retrieving || ['refreshing_media', 'waiting_media', 'requesting_media', 'receiving_media', 'downloading', 'checking_media'].includes(job.stage) || job.outputs?.length);
       const legacy = (job.status === 'failed' || job.status === 'succeeded') &&
         /^(?:视频已生成，但没有找到预览窗口或视频地址|无法读取生成的视频文件)(?:$|（已保留)/.test(job.error || job.message || '');
-      // Repair only the *last* result of an identified task. Earlier retries may
-      // have an ambiguous receipt followed by a real failure or saved video.
-      const lastReply=String(job.error || job.message || '');
-      const ambiguous = job.status==='failed' && !job.outputs?.length && !job.quotaError &&
-        !job.modelLimited && job.params?.count===1 &&
-        /^生成失败[:：](?:已提交[，,]但|视频模型(?:连续[两二2]次)?返回|服务端返回500[，,])?结果无法确认[。.]?$/.test(lastReply.replace(/\s/g,''));
-      const unconfirmed = ambiguous || (job.status === 'failed' &&
+      // 1.2.13 stripped the failure prefix from some terminal receipts.
+      // Limit repair to the distinctive final retry report or a recorded
+      // failure of this attempt. Leave plain delivery/lookup uncertainty alone.
+      const lastReply=String(job.message||'').trim();
+      const legacyReceipt=lastReply.match(/^Muse 回执：(.+?)[。.]?可重新取回，不会重新生成。$/);
+      if(legacyReceipt && job.status==='pending_download' && job.stage==='unconfirmed' &&
+          job.marker && job.accountId && !job.retrieving && !job.outputs?.length &&
+          !job.quotaError && !job.excludedOutputs?.length && job.params?.count===1) {
+        const reason=legacyReceipt[1].replace(/[。.]+$/,'');
+        const text=reason.replace(/\s+/g,'');
+        const previous=(Array.isArray(job.trace)?job.trace:[]).findLast(t=>['failed','retry','sent','queued','done'].includes(t?.stage));
+        const wasFailure=previous?.stage==='failed' &&
+          String(previous.text||'').replace(/^(?:任务失败：)?生成失败[:：]/,'').replace(/[。.]+$/,'').replace(/\s+/g,'')===text;
+        if(wasFailure || /^视频已提交[，,]?但结果无法确认[，,]重试后仍无法确认$/.test(text)){
+          repairedReceipts=true;
+          job.message=job.error='生成失败：'+reason+'。';
+          job.status='failed';job.stage='error';job.retrieving=false;job.autoRetrieve=false;
+          job.trace=[...(Array.isArray(job.trace)?job.trace:[]),{t:now,stage:'failed',text:job.error}].slice(-240);
+        }
+      }
+      const unconfirmed = (job.status === 'failed' &&
         /^(?:Muse 一直没有确认接收消息（消息一直显示“仍在发送中”|等待视频生成超时，请稍后重试)/.test(job.error || job.message || '')) ||
         (job.status === 'running' && !job.outputs?.length && ['confirming','generating','verifying','sent','waiting_more'].includes(job.stage));
       if ((legacy || interrupted || unconfirmed) && job.marker && job.accountId) {
@@ -403,14 +459,10 @@ class JobStore {
         job.retrieving = false;
         job.message = unconfirmed ? '原任务结果待确认。点击“重新取回”查找原视频，不会重新生成。'
           : interrupted ? '取回中断，可重新取回原视频。' : '已检测到视频卡片，本地未完整保存。可重新取回，不会重新生成。';
-        if (ambiguous) {
-          repairedReceipts=true;
-          job.autoRetrieve=false;
-          job.message='Muse 回执：'+lastReply.replace(/^生成失败[:：]/,'').replace(/[。.]+$/,'')+'。可重新取回，不会重新生成。';
-        }
         job.error = '';
         job.finishedAt = job.finishedAt || now;
         job.trace = Array.isArray(job.trace) ? job.trace : [];
+        if(isImage(job))job.message=job.message.replaceAll('视频','图片');
         job.trace.push({ t: now, stage: job.stage, text: job.message });
       } else if (job.status === 'running') {
         job.status = 'failed';
@@ -424,7 +476,7 @@ class JobStore {
       updateVideoQuality(job);
     }
     if (repairedReceipts) {
-      const backup=path.join(this.dataDir,'jobs.pre-1.2.13.json');
+      const backup=path.join(this.dataDir,'jobs.pre-1.2.14.json');
       if (!fs.existsSync(backup)) fs.copyFileSync(this.file,backup,fs.constants.COPYFILE_EXCL);
     }
     if (compacted) {
@@ -438,15 +490,24 @@ class JobStore {
     for (const j of this.data.jobs) {
       if (!Number.isSafeInteger(j.groupSeq) || j.groupSeq < 1) continue;
       groups.set(j.groupId || j.id, j.groupSeq);
-      this.data.nextGroupSeq = Math.max(this.data.nextGroupSeq, j.groupSeq + 1);
+      this.data[groupCounter(j)] = Math.max(this.data[groupCounter(j)], j.groupSeq + 1);
     }
     const order = j => Number((j.groupId || j.id).slice(1)) || j.seq || 0;
     for (const j of [...this.data.jobs].sort((a,b) => order(a)-order(b))) {
       const key = j.groupId || j.id;
-      if (!groups.has(key)) groups.set(key, this.data.nextGroupSeq++);
+      if (!groups.has(key)) groups.set(key, this.data[groupCounter(j)]++);
       j.groupSeq = groups.get(key);
     }
-    jobFiles.restoreHistory(this.data);
+    // 1.4.0 discarded thumbnail bytes, then a retry replaced the evidence with
+    // 'unconfirmed'. Preserve that distinction without fabricating a file.
+    for(const j of this.data.jobs){
+      if(!isImage(j)||j.outputs?.length||j.status!=='pending_download')continue;
+      if(j.imagePreview&&!fs.existsSync(path.join(this.dataDir,'generations',j.id,'preview.png')))delete j.imagePreview;
+      if(!j.imagePreview&&!j.sawPreview&&!j.trace?.some(t=>/仅有 \d+×\d+ 预览/.test(t.text)))continue;
+      j.sawPreview=true;j.stage='pending_download';
+      j.message=j.imagePreview?'已保留本地预览。可继续取原图，不会重新生成。':'曾检测到预览，旧版未保存文件。可重新取回，不会重新生成。';
+    }
+    for(const image of [false,true]) jobFiles.restoreHistory(workshopData(this.data,image));
     this.save();
   }
 
@@ -484,7 +545,7 @@ class JobStore {
     if (!Array.isArray(variants) || !variants.length || variants.length > 4 ||
         new Set(variants.map(v => v.marker)).size !== variants.length) throw Error('生成任务数量或编号无效');
     const first = this.data.nextSeq;
-    const groupSeq = this.data.nextGroupSeq++;
+    const groupSeq = this.data[groupCounter(payload)]++;
     const length = this.data.jobs.length;
     const createdAt = Date.now();
     try {
@@ -496,32 +557,34 @@ class JobStore {
     } catch (error) {
       this.data.jobs.length = length;
       this.data.nextSeq = first;
-      this.data.nextGroupSeq = groupSeq;
+      this.data[groupCounter(payload)] = groupSeq;
       throw error;
     }
   }
 
   create(payload = {}) {
-    const {nextSeq, nextGroupSeq, jobs} = this.data;
+    const {nextSeq, nextGroupSeq, nextImageGroupSeq, jobs} = this.data;
     const length = jobs.length;
     try {
-      const job = this._append(payload, {groupSeq: this.data.nextGroupSeq++});
+      const job = this._append(payload, {groupSeq: this.data[groupCounter(payload)]++});
       this.save();
       return safeClone(job);
     } catch (error) {
       jobs.length = length;
-      Object.assign(this.data, {nextSeq, nextGroupSeq});
+      Object.assign(this.data, {nextSeq, nextGroupSeq, nextImageGroupSeq});
       throw error;
     }
   }
 
-  changeHistory(input) { return jobFiles.changeHistory(this,input); }
+  changeHistory(input) { return jobFiles.changeHistory({data:workshopData(this.data,input?.kind==="image"),save:()=>this.save()},input); }
 
   _append(payload, group = {}) {
     const params = payload.params || {};
     const count = Math.max(1, Math.min(4, Math.floor(Number(params.count) || 1)));
     const duration = Math.max(4, Math.min(30, Math.floor(Number(params.duration) || 30)));
-    const ratio = RATIOS.has(String(params.ratio || '')) ? String(params.ratio) : '16:9';
+    if (isImage(payload) && (count!==1 || payload.assets?.length>10 || payload.assets?.some(a=>a.type!=='image')))
+      throw Error('图片工坊只支持图片参考，最多 10 张');
+    const frame = framing(params);
     const now = Date.now();
     const seq = this.data.nextSeq++;
     const job = {
@@ -533,7 +596,7 @@ class JobStore {
       message: '等待可用账号',
       createdAt: now,
       ...group,
-      historyId: this.data.history.activeId,
+      historyId: (isImage(payload)?this.data.imageHistory:this.data.history).activeId,
       ...(payload.exportSettings ? {exportSettings: safeClone(payload.exportSettings)} : {}),
       ...(payload.requestId ? {requestId:payload.requestId, requestHash:payload.requestHash} : {}),
       ...(payload.agent ? {agent:{name:payload.agent.name,tag:payload.agent.tag}} : {}),
@@ -544,7 +607,7 @@ class JobStore {
       promptOriginal: String(payload.promptOriginal || ''),
       promptFinal: String(payload.promptFinal || ''),
       promptTokens: Array.isArray(payload.promptTokens) ? safeClone(payload.promptTokens) : [],
-      params: { ratio, count, duration, ...(params.more ? {more:videoOptions.normalize(params.more)} : {}) },
+      params: isImage(payload) ? {...frame,kind:"image",count:1} : { ...frame, count, duration, ...(params.more ? {more:videoOptions.normalize(params.more)} : {}) },
       assets: Array.isArray(payload.assets) ? safeClone(payload.assets) : [],
       outputs: [],
       error: '',
@@ -565,7 +628,7 @@ class JobStore {
       job.attempts = 1;
       job.autoRetrySkipped = true;
     }
-    const allowed = ['status', 'stage', 'message', 'accountId', 'accountEmail', 'startedAt', 'finishedAt', 'outputs', 'error', 'quotaError', 'modelLimited', 'attempts', 'retrieving', 'autoRetrieve', 'autoRetrieveUsed'];
+    const allowed = ['status', 'stage', 'message', 'accountId', 'accountEmail', 'startedAt', 'finishedAt', 'outputs', 'error', 'quotaError', 'modelLimited', 'attempts', 'retrieving', 'autoRetrieve', 'autoRetrieveUsed', 'imagePreview', 'sawPreview'];
     for (const key of allowed) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
         if (key === 'outputs' && Array.isArray(patch.outputs)) job.outputs = safeClone(patch.outputs);
@@ -628,6 +691,20 @@ class JobStore {
     }
   }
 
+  abandon(id) {
+    const job=this._find(id);
+    if(!job||job.status!=='pending_download')return null;
+    const before=safeClone(job);
+    try {
+      return this.update(id,{status:'canceled',stage:'abandoned',retrieving:false,autoRetrieve:false,
+        finishedAt:job.finishedAt||Date.now(),message:'已放弃本地取回，原任务及已保存文件不变',
+        traceStage:'abandoned',traceText:'用户放弃本地取回，不再自动查收。未取消或重新提交 Muse 任务。'});
+    } catch(error) {
+      this.data.jobs[this.data.jobs.indexOf(job)]=before;
+      throw error;
+    }
+  }
+
   cancelQueued(id) {
     const job = this._find(id);
     if (!job || job.status !== 'queued') return null;
@@ -644,8 +721,14 @@ class JobStore {
   retry(id) {
     const job = this._find(id);
     if (!job) return null;
-    if (job.status !== 'failed' && job.status !== 'canceled') return null;
+    if (job.stage==='abandoned'||(job.status !== 'failed' && job.status !== 'canceled')) return null;
     const now = Date.now();
+    // A manual regeneration must never claim a late result from the failed turn.
+    const oldMarker=job.marker;
+    if(typeof job.promptFinal==='string' && oldMarker &&
+        this._retag(job,'m-'+crypto.randomBytes(4).toString('hex'))){
+      job.trace=[...(job.trace||[]),{t:now,stage:'retry_marker',text:'原任务标记：'+oldMarker+'，手动重生成使用新标记'}];
+    }
     job.status = 'queued';
     job.stage = 'queued';
     job.message = '等待可用账号';
@@ -698,10 +781,11 @@ class JobStore {
 }
 
 module.exports = {
+  framing,
   AssetStore,
   JobStore,
   AVATAR_DIGESTS,
-  classifyAsset,
+  classifyAsset, imageHeader,
   sanitizeOriginalName,
   ASSET_LIMITS,
   MAX_ASSET_SIZE,

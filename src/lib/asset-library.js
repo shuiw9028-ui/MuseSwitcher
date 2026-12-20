@@ -67,6 +67,11 @@ function createLibrary({assets,jobs,resolveGenerationFile,cliPath}) {
     if(typeof id!=='string'||!Object.hasOwn(assets.data.assets,id)) throw Error('素材不存在');
     return assets.data.assets[id];
   }
+  function libraryAsset(a) {
+    const result=assets.publicAsset(a);
+    if(a.libraryCut)result.cut=structuredClone(a.libraryCut);
+    return result;
+  }
   function local(id) {
     const a=record(id);
     const p=assets.pathFor(id);
@@ -88,6 +93,21 @@ function createLibrary({assets,jobs,resolveGenerationFile,cliPath}) {
       return fileInfo(f);
     });
     const file=collection(data,o.collection);
+    if(op==='setCut'){
+      const a=record(o.id);
+      if(!file.ids.includes(a.id))throw Error('素材已移出当前文件');
+      local(a.id);
+      const previous=a.libraryCut;
+      if(o.cut===null)delete a.libraryCut;
+      else a.libraryCut=require('./edit-media').cleanCut(a.type,o.cut);
+      try{assets.save();}
+      catch(e){if(previous)a.libraryCut=previous;else delete a.libraryCut;throw e;}
+      return libraryAsset(a);
+    }
+    if(op==='edit') {
+      const source=local(o.id);
+      return require('./edit-media').edit(assets,record(o.id),source,o,file.id);
+    }
     if(op==='import') {
       if(!Array.isArray(o.paths) || !o.paths.length || o.paths.length>120) throw Error('一次请选择 1 至 120 个素材');
       return assets.addFiles(o.paths,{}, {collection:file.id,libraryOnly:true});
@@ -95,7 +115,7 @@ function createLibrary({assets,jobs,resolveGenerationFile,cliPath}) {
     if(op==='list') {
       if(o.type && !types.includes(o.type)) throw Error('未知素材类型');
       const items=file.ids.map(id=>data.assets[id]).filter(a=>a&&(!o.type||o.type===a.type))
-        .map(a=>assets.publicAsset(a));
+        .map(libraryAsset);
       return {file:fileInfo(file),items:sorted(items,o.sort||file.sort,o.order?o.order==='desc':file.desc)};
     }
     if(op==='metadata') {
@@ -116,12 +136,12 @@ function createLibrary({assets,jobs,resolveGenerationFile,cliPath}) {
       const out=job?.outputs?.find(a=>Number(a.index)===Number(o.index||1));
       if(!out) throw Error('未找到这条任务的成片');
       const p=resolveGenerationFile(job.id,out.file);
-      if(!p || !fs.existsSync(p)) throw Error('视频文件不存在');
+      if(!p || !fs.existsSync(p)) throw Error('成品文件不存在');
       const result=await assets.addFiles([p],{},{
         collection:file.id,outputKey:[job.id,out.index,out.sha256||out.file].join(':'),
-        expected:out.sha256, duration:out.duration, name:job.id+'-视频'+out.index+path.extname(p)
+        expected:out.sha256, duration:out.duration, name:job.id+(job.params?.kind==='image'?'-图片':'-视频')+out.index+path.extname(p)
       });
-      if(!result.accepted.length) throw Error(result.rejected[0]?.reason||'视频加入失败');
+      if(!result.accepted.length) throw Error(result.rejected[0]?.reason||'成品加入失败');
       return {file:fileInfo(collection(data,file.id)),asset:result.accepted[0],reused:!!result.reused};
     }
     const ids=[...new Set(o['asset-id']||[])];
@@ -139,7 +159,7 @@ function createLibrary({assets,jobs,resolveGenerationFile,cliPath}) {
     }
     if(op==='use') {
       for(const id of ids) local(id);
-      return {items:ids.map(id=>assets.publicAssetById(id))};
+      return {items:ids.map(id=>libraryAsset(record(id)))};
     }
     return mutate(assets,next=>{
       const f=next.files.find(a=>a.id===file.id);

@@ -32,6 +32,23 @@
     image: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.4"/><path d="m5 17 4.5-4.5 3.2 3.2L16 12l4 4"/></svg>',
     recall: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h2M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
   };
+  let workshop='video', agentMode=false, rooms;
+  // Preserve both media drafts while the chat workspace is in front.
+  const roomFor=id=>rooms?.activeFor(id);
+  const isPicture=job=>job?.params?.kind==='image';
+  const kindOf=job=>isPicture(job)?'image':'video';
+  const mediaLabel=job=>isPicture(job)?'图片':'视频';
+  const modeKey=kind=>kind==='image'?'imageAutoMode':'autoMode';
+  const quotaKey=kind=>kind==='image'?'imageQuotaBlockedUntil':'quotaBlockedUntil';
+  const limitKey=kind=>kind==='image'?'imageConcurrency':'concurrency';
+  const studioView=()=>agentMode?'agent':workshop==='image'?'images':'studio';
+  const currentView=()=>state.view==='studio'?studioView():state.view;
+  const drafts={video:null,image:null};
+  const blankHistory=()=>({activeId:'default',files:[{id:'default',name:'未命名文件'}]});
+  const histories={video:blankHistory(),image:blankHistory()};
+  const blankDraft=kind=>({assets:[],promptTokens:[],params:{...(kind==='image'?{kind}:{}),ratio:kind==='image'?'1:1':'16:9',count:1}});
+  const imageError='图像模式只支持图片参考，最多 10 张';
+  const allowedImages=items=>items.length<=10 && items.every(a=>a.type==='image');
   const ASSET_LIMITS = { image: 20, video: 5, audio: 5 };
   const ASSET_LABEL = { image: '图片', video: '视频', audio: '音频' };
   const ASSET_TYPE_ORDER = ['image', 'video', 'audio'];
@@ -50,7 +67,7 @@
     info: null,
     accounts: [],
     activeId: null,
-    settings: { autoLogin: true, autoMode: false, view: '', concurrency: 2, guideMutedOn: '' },
+    settings: { autoLogin: true, autoMode: false, view: '', concurrency: 2, imageConcurrency:2, guideMutedOn: '' },
     copiesMax: -1,
     search: '',
     webview: null,
@@ -75,7 +92,7 @@
     jobs: [],
     jobsSelected: new Set(),
     jobFilter: '',
-    history: {activeId:'default',files:[{id:'default',name:'未命名文件'}]},
+    get history(){return histories[workshop];},
     workers: new Map(),
     loginTasks: new Map(),
     loginBatch: { total: 0, done: 0, ok: 0, failed: 0 },
@@ -141,56 +158,100 @@
     return null;
   }
 
-  function quotaBlocked(account) {
-    return !!account?.manualQuotaBlocked || Number(account?.quotaBlockedUntil || 0) > Date.now();
+  function quotaBlocked(account, kind=workshop) {
+    return !!account?.manualQuotaBlocked || Number(account?.[quotaKey(kind)] || 0) > Date.now();
   }
 
+  const markLabels={mild:'轻度',moderate:'中度',severe:'重度'};
+  const markTags=['额度不足','时长异常','生成失败','取回异常','登录异常','送达异常','其他异常'];
+  function markPaused(account){return account?.manualMark?.level==='severe';}
+  function lowerPriority(account){return account?.manualMark?.level==='moderate';}
+
   async function setQuotaFlag(id,blocked) {
-    const result = await window.museApp.setManualQuota(id,blocked);
+    const result=typeof blocked==='boolean'
+      ? await window.museApp.setManualQuota(id,blocked)
+      : await window.museApp.setManualMark(id,blocked);
     if (!result?.ok) throw new Error(result?.error || '无法更新额度标记');
     const current=state.accounts.find(a=>a.id===id);
     if (current) {
       current.manualQuotaBlocked=result.manualQuotaBlocked;
+      current.manualMark=result.manualMark;
       current.quotaBlockedUntil=result.quotaBlockedUntil;
     }
     renderAccountList();
     renderStudioSummary();
     scheduleJobs();
     return {id,manualQuotaBlocked:result.manualQuotaBlocked,quotaBlockedUntil:result.quotaBlockedUntil,
-      quotaBlocked:quotaBlocked(result)};
+      quotaBlocked:quotaBlocked(result,'video')};
   }
 
   function openQuotaDialog(id) {
     const account=state.accounts.find(a=>a.id===id);
     if (!account) return;
     const dialog=$('quotaDialog'), confirm=$('quotaConfirm');
-    const manual=!!account.manualQuotaBlocked;
-    const auto=Number(account.quotaBlockedUntil)>Date.now();
+    const mark=account.manualMark;
+    const chosen=new Set(mark?.tags||[]);
+    const auto=Number(account[quotaKey(workshop)])>Date.now();
+    const custom=$('markCustom'),fields=$('markFields'),clear=$('markClear');
     $('quotaAccount').textContent=account.email;
     $('quotaAutomatic').textContent=auto
-      ? 'Muse 已提示额度不足。本地自动暂停至 '+formatDateTime(account.quotaBlockedUntil)+'，解除手动标记不影响此限制。'
-      : '当前没有自动额度限制。';
-    $('quotaHelp').textContent=manual
-      ? '已手动标记为额度不足。解除后，账号符合其他条件时可再次接收新任务。'
-      : '标记后不再分配新任务，直到手动解除。已提交的任务和原片查收不受影响。';
-    confirm.textContent=manual?'解除手动标记':'标记额度不足';
-    confirm.disabled=false;
-    $('quotaCancel').onclick=$('quotaClose').onclick=()=>dialog.close();
-    confirm.onclick=async()=>{
-      confirm.disabled=true;
-      try {
-        const updated=await setQuotaFlag(id,!manual);
-        dialog.close();
-        toast(!manual?'已标记额度不足，暂停分配新任务':updated.quotaBlocked?'手动标记已解除，自动限制仍有效':'已解除手动标记','success');
-      } catch { toast('额度标记保存失败，请重试','error'); }
-      finally { confirm.disabled=false; }
+      ? 'Muse 提示额度不足，自动暂停至 '+formatDateTime(account[quotaKey(workshop)])+'。清除标注不会解除此限制。':'';
+    const choices=$('markTags');
+    const currentTags=()=>[...new Set([...chosen,custom.value.trim()].filter(Boolean))];
+    const level=()=>fields.querySelector('input[name=markLevel]:checked').value;
+    const refresh=()=>{
+      const tags=currentTags();
+      confirm.disabled=!tags.length;
+      const paused=tags.includes('额度不足');
+      $('quotaHelp').textContent=paused?'标记额度不足后，无论等级均暂停新任务。已提交任务仍可取回。':
+        level()==='severe'?'已提交任务正常继续，仍可查看和取回成片。':
+        level()==='moderate'?'其他可用账号优先。不会中断正在运行的任务。':
+        '仅显示提醒，不影响分配。标注保存在本机，需手动清除。';
     };
+    const extra=[...chosen].find(t=>!markTags.includes(t));
+    custom.value=extra||'';
+    if(extra)chosen.delete(extra);
+    choices.replaceChildren(...markTags.map(tag=>{
+      const b=makeEl('button','',tag);
+      b.type='button';b.dataset.tag=tag;
+      b.setAttribute('aria-pressed',String(chosen.has(tag)));
+      b.onclick=()=>{
+        if(chosen.has(tag))chosen.delete(tag);else chosen.add(tag);
+        b.setAttribute('aria-pressed',String(chosen.has(tag)));
+        refresh();
+      };
+      return b;
+    }));
+    fields.querySelector('input[value="'+(mark?.level||'mild')+'"]').checked=true;
+    fields.oninput=refresh;
+    const lock=busy=>{
+      fields.disabled=clear.disabled=$('quotaClose').disabled=$('quotaCancel').disabled=busy;
+      if(busy)confirm.disabled=true;else refresh();
+    };
+    clear.hidden=!mark;
+    dialog.oncancel=e=>{if(fields.disabled)e.preventDefault();};
+    $('quotaCancel').onclick=$('quotaClose').onclick=()=>dialog.close();
+    const save=async value=>{
+      if(fields.disabled)return;
+      lock(true);
+      try{
+        await setQuotaFlag(id,value);
+        dialog.close();
+        toast(value?'账号标注已保存':auto?'标注已清除，自动额度限制仍有效':'账号标注已清除','success');
+      }catch{ lock(false);$('quotaHelp').textContent='保存失败，请重试。';return; }
+      lock(false);
+    };
+    clear.onclick=()=>save(null);
+    confirm.onclick=()=>save({tags:currentTags(),level:level()});
+    lock(false);
     dialog.showModal();
   }
 
   // Sort a display projection only. Worker selection and account storage have
   // separate ordering rules. Group peers keep their original relative order.
   function statusFor(account, last, duration) {
+    const room=roomFor(account.id);
+    if(room)return {rank:1.5,dot:'purple',label:room.closeRequest?'待结束确认':'Agent 对话中',meta:'任务组 '+String(room.seq).padStart(4,'0')};
     const worker = workerForAccount(account.id);
     const ui = accountUi(account.id);
     if (worker && !worker.manualPage) {
@@ -199,15 +260,16 @@
       return {rank:1, dot:'purple', label:'生成中'};
     }
     if (quotaBlocked(account)) return {rank:8, dot:'gray', label:'额度不足'};
+    if (markPaused(account)) return {rank:7,dot:'gray',label:'已暂停'};
     if (ui?.status==='failed') return {rank:6, dot:'red', label:'登录失败'};
     if (state.loginTasks.has(account.id)) return {rank:3, dot:'purple', label:'登录中'};
     if (worker?.manualPage) return {rank:3,dot:'purple',label:'手动对话'};
     if (account.hasPassword===false) return {rank:7, dot:'gray', label:'缺少登录信息'};
     if (!account.hasSession && !state.settings.autoLogin) return {rank:6, dot:'amber', label:'未登录'};
-    if (account.modelLimited && duration>10) return {rank:7, dot:'gray', label:'时长受限',meta:'最多 10 秒'};
+    if (workshop==='video' && account.modelLimited && duration>10) return {rank:7, dot:'gray', label:'时长受限',meta:'最多 10 秒'};
     if (last?.status==='failed' && !last.quotaError) return {rank:5, dot:'red', label:'上次生成失败'};
     if (last?.status==='pending_download') return {rank:4,dot:'amber',label:last.stage==='unconfirmed'?'待确认':'待取回'};
-    if (account.modelLimited) return {rank:0, dot:'gray', label:'时长受限', meta:'最多 10 秒'};
+    if (workshop==='video' && account.modelLimited) return {rank:0, dot:'gray', label:'时长受限', meta:'最多 10 秒'};
     return {rank:0, dot:account.hasSession?'green':'', label:account.hasSession?'已登录':'未登录'};
   }
 
@@ -215,7 +277,7 @@
   // Keep the row's business priority even while its page is loading.
   function accountRow(account, last, duration) {
     const row=statusFor(account,last,duration);
-    if (state.view!=='accounts' || account.id!==state.activeId || quotaBlocked(account) ||
+    if (roomFor(account.id) || state.view!=='accounts' || account.id!==state.activeId || quotaBlocked(account) || markPaused(account) ||
         workerForAccount(account.id) || state.loginTasks.has(account.id)) return row;
     if (state.mode==='loading') return {...row,dot:'purple',label:'加载中'};
     if (state.mode==='logging') return {...row,dot:'purple',label:'登录中'};
@@ -324,6 +386,18 @@
 
   function renderView() {
     const inStudio = state.view === 'studio';
+    const image=workshop==='image';
+    const title=image?'图片':'视频';
+    $('openMonitorBtn').title='查看视频和图像的实时任务';
+    document.body.classList.toggle('image-workshop',image&&!agentMode);
+    document.body.classList.toggle('agent-workshop',agentMode&&inStudio);
+    $('modeSelect').value=agentMode?'agent':workshop;
+    syncUiSelect($('modeSelect'));
+    $('promptDialogTitle').textContent=title+'提示词';
+    $('promptEditor').setAttribute('aria-label',title+'提示词');
+    $('promptEditor').dataset.placeholder=image?'描述想生成的图片，输入 @ 引用参考图':'描述你想生成的画面，输入 @ 引用素材';
+    $('assetFileInput').accept=image?'image/*':'image/*,video/*,audio/*';
+    $('imageLimit').hidden=!image;
     document.body.classList.toggle('view-studio', inStudio);
     const managing = state.view === 'library';
     document.body.classList.toggle('view-accounts', state.view === 'accounts');
@@ -332,12 +406,12 @@
     assetLibrary?.setManaged(managing);
     $('studioView').classList.toggle('hidden', !inStudio);
     for (const tab of $('viewTabs').querySelectorAll('.view-tab')) {
-      const active = tab.dataset.view === state.view;
+      const active = tab.dataset.view==='studio' ? inStudio : tab.dataset.view === currentView();
       tab.classList.toggle('active', active);
-      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+      tab.setAttribute('aria-pressed', String(active));
     }
     if (state.studio.monitorOpen) {
-      $('closeMonitorBtn').textContent = inStudio ? '返回视频工坊' : '关闭画面';
+      $('closeMonitorBtn').textContent = inStudio ? '返回创作工坊' : '关闭画面';
     }
   }
 
@@ -350,6 +424,8 @@
   function renderCurrent() {
     const account = currentAccount();
     const avatar = $('currentAvatar');
+    $('backToRoom').hidden=!roomFor(account?.id);
+    $('reloginBtn').hidden=!!roomFor(account?.id);
     if (!account) {
       avatar.className = 'avatar big';
       applyAvatar(avatar, null);
@@ -403,6 +479,10 @@
         pillText = '待导入';
         sub = account.hasSession ? '会话已保存' : '导入账号开始使用';
         canRelogin = false;
+    }
+    if(roomFor(account.id)){
+      pillText=roomFor(account.id).closeRequest?'待结束确认':'Agent 对话中';pillKind='loading';canRelogin=false;
+      sub='Muse 原界面 · 账号仍由对话占用';
     }
     setPill(pillKind, pillText);
     $('currentSub').textContent = sub;
@@ -471,8 +551,8 @@
     state.accountListDuration=duration;
     // Do not wait for the next account poll when a timed quota block expires.
     const now=Date.now();
-    const expiry=state.accounts.reduce((ts,a)=>!a.manualQuotaBlocked && a.quotaBlockedUntil>now ?
-      Math.min(ts,a.quotaBlockedUntil):ts,Infinity);
+    const expiry=state.accounts.reduce((ts,a)=>!a.manualQuotaBlocked && a[quotaKey(workshop)]>now ?
+      Math.min(ts,a[quotaKey(workshop)]):ts,Infinity);
     if (state.quotaExpiry!==expiry) {
       clearTimeout(state.quotaTimer);
       state.quotaExpiry=expiry;
@@ -483,13 +563,14 @@
     }
     const latest=new Map();
     for (const job of state.jobs) {
-      if (!job.accountId || !['failed','pending_download','succeeded'].includes(job.status)) continue;
+      if (kindOf(job)!==workshop || !job.accountId || !['failed','pending_download','succeeded'].includes(job.status)) continue;
       const prior=latest.get(job.accountId);
       if (!prior || (job.startedAt||job.createdAt||0)>(prior.startedAt||prior.createdAt||0) ||
           ((job.startedAt||job.createdAt)===(prior.startedAt||prior.createdAt) && job.seq>prior.seq))
         latest.set(job.accountId,job);
     }
-    const visible=state.accounts.filter(a=>!q||a.email.toLowerCase().includes(q))
+    const visible=state.accounts.filter(a=>!q||a.email.toLowerCase().includes(q)||
+      a.manualMark?.tags.some(t=>t.toLowerCase().includes(q))||markLabels[a.manualMark?.level]?.includes(q))
       .map(account=>({account,st:accountRow(account,latest.get(account.id),duration)}))
       .sort((a,b)=>a.st.rank-b.st.rank);
     if (!visible.length) {
@@ -506,21 +587,23 @@
       const card=existing.get(account.id)||createAccountCard(account.id);
       card.classList.toggle('active',account.id===selected);
       card.setAttribute('aria-pressed',String(account.id===selected));
-      const blocked=quotaBlocked(account);
-      const signature=JSON.stringify([account.email,st,blocked,account.quotaBlockedUntil,account.manualQuotaBlocked,account.durationWarning]);
+      const chatting=!!roomFor(account.id);
+      card.classList.toggle('in-room',chatting);
+      const blocked=!chatting&&quotaBlocked(account);
+      const signature=JSON.stringify([account.email,st,blocked,workshop,account[quotaKey(workshop)],account.manualQuotaBlocked,account.manualMark,account.durationWarning]);
       if (signature===card.rowSignature) return card;
       card.rowSignature=signature;
       card.dataset.priority=String(st.rank);
-      card.classList.toggle('quota-empty',blocked);
+      card.classList.toggle('quota-empty',!chatting&&(blocked||markPaused(account)));
       card.classList.toggle('unavailable',st.rank>=6);
-      card.setAttribute('aria-label',`切换到 ${account.email}，${st.label}`+(account.durationWarning?'，时长异常，降低优先级':''));
-      card.title=account.email;
+      card.setAttribute('aria-label',`切换到 ${account.email}，${st.label}`+(workshop==='video'&&account.durationWarning?'，时长异常，降低优先级':''));
+      card.title=chatting?'打开 Muse 原界面 · '+account.email:account.email;
       applyAvatar(card.querySelector('.avatar'),account);
       card.querySelector('.acc-email').textContent=account.email;
       card.querySelector('.acc-delete').setAttribute('aria-label',`删除 ${account.email}`);
       const meta=card.querySelector('.acc-meta');
       meta.title=blocked ? (account.manualQuotaBlocked?'手动标记额度不足，已暂停新任务':
-        'Muse 提示额度不足，本地暂停至 '+formatDateTime(account.quotaBlockedUntil)) :
+        'Muse 提示额度不足，本地暂停至 '+formatDateTime(account[quotaKey(workshop)])) :
         st.label==='时长受限'?'根据历史回执按最多 10 秒调度，不能据此确定模型版本':'';
       meta.querySelector('.dot').className=('dot '+st.dot).trim();
       meta.querySelector('.acc-status').textContent=st.label;
@@ -528,7 +611,7 @@
       sub.hidden=!st.meta;
       sub.textContent=st.meta?'· '+st.meta:'';
       const flag=meta.querySelector('.account-duration-flag');
-      if (account.durationWarning) {
+      if (!chatting&&workshop==='video'&&account.durationWarning) {
         const w=account.durationWarning;
         const note=flag||makeEl('span','account-duration-flag','时长异常');
         note.title='上次要求 '+w.expectedDuration+' 秒，实际 '+formatVideoDuration(w.actualDuration)
@@ -536,10 +619,12 @@
         if (!flag) sub.before(note);
       } else flag?.remove();
       const btn=meta.querySelector('.acc-quota');
-      btn.textContent=account.manualQuotaBlocked?'手动':'额度';
-      btn.title=account.manualQuotaBlocked?'解除手动额度标记':'查看额度状态或手动标记额度不足';
+      const mark=account.manualMark;
+      btn.textContent=mark?markLabels[mark.level]+' · '+mark.tags[0]+(mark.tags.length>1?' +'+(mark.tags.length-1):''):'标注';
+      btn.title=mark?markLabels[mark.level]+' · '+mark.tags.join('、')+'（点击修改标注）':'标注异常或额度不足';
       btn.setAttribute('aria-label',account.email+' · '+btn.title);
-      btn.classList.toggle('marked',!!account.manualQuotaBlocked);
+      btn.classList.toggle('marked',!!mark);
+      btn.dataset.level=mark?.level||'';
       return card;
     });
     arrangeAccounts(container,rows);
@@ -552,13 +637,16 @@
     card.setAttribute('role','button');
     const main=makeEl('div','acc-main');
     const meta=makeEl('div','acc-meta');
+    const locate=makeEl('button','room-jump','回对话');
+    locate.type='button';locate.title='定位到此账号的 Agent 任务组';
+    locate.onclick=e=>{e.stopPropagation();rooms.locate(id);};
     const quota=makeEl('button','acc-quota');
     quota.type='button';
     quota.setAttribute('aria-haspopup','dialog');
     const configure=e=>{e.preventDefault();e.stopPropagation();openQuotaDialog(id);};
     quota.onclick=configure;
     card.addEventListener('contextmenu',configure);
-    meta.append(makeEl('span','dot'),makeEl('span','acc-status'),makeEl('span','acc-limit'),quota);
+    meta.append(makeEl('span','dot'),makeEl('span','acc-status'),makeEl('span','acc-limit'),locate,quota);
     main.append(makeEl('div','acc-email'),meta);
     const del=makeEl('button','acc-delete');
     del.type='button';
@@ -584,24 +672,24 @@
   // next submission's size. Only the scheduler may allocate a free account.
   function effectiveAccountCount() {
     const duration = Number($('durationSelect').value) || 30;
-    return state.accounts.filter(a => accountBaseEligible(a) && (!a.modelLimited || duration <= 10)).length;
+    return state.accounts.filter(a => accountBaseEligible(a) && (workshop==='image'||!a.modelLimited || duration <= 10)).length;
   }
 
-  // One queue for the studio, all CLI agents and explicit retrievals.
+  // Independent per-workshop quotas. Desktop and CLI share slots within one workshop.
   // A depleted account may still read its old results, so keep a limit even
   // when there are no remaining accounts eligible for a new submission.
-  function queueMaximum() {
-    return Math.min(4, state.accounts.filter(accountBaseEligible).length) || 4;
+  function queueMaximum(kind=workshop) {
+    return Math.min(4, state.accounts.filter(a=>accountBaseEligible(a,kind)).length) || 4;
   }
 
-  function queueLimit() {
-    return Math.min(queueMaximum(),Math.max(1,Math.floor(Number(state.settings.concurrency)||2)));
+  function queueLimit(kind=workshop) {
+    return Math.min(queueMaximum(kind),Math.max(1,Math.floor(Number(state.settings[limitKey(kind)])||2)));
   }
 
-  function queueSnapshot() {
-    const activeJobs = Array.from(state.workers.values()).filter(w=>!w.finished).map(w=>w.jobId);
-    const concurrency=queueLimit();
-    return {concurrency, configuredConcurrency:state.settings.concurrency, activeJobs,
+  function queueSnapshot(kind=workshop) {
+    const activeJobs = Array.from(state.workers.values()).filter(w=>!w.finished && kindOf(findJob(w.jobId))===kind).map(w=>w.jobId);
+    const concurrency=queueLimit(kind);
+    return {concurrency, configuredConcurrency:state.settings[limitKey(kind)], activeJobs,
       freeSlots: Math.max(0,concurrency-activeJobs.length)};
   }
 
@@ -619,8 +707,9 @@
   // A long-video draft must not reduce the limit for unrelated short jobs.
   function renderQueueLimit() {
     const field = $('concurrencyInput');
-    const max = queueMaximum();
-    const value = queueLimit();
+    const kind = settingsKind();
+    const max = queueMaximum(kind);
+    const value = queueLimit(kind);
     field.max = String(max);
     field.title = `可输入 1–${max}，仅工坊可修改。CLI 共用此上限，超限不排队`;
     if (document.activeElement !== field) field.value = String(value);
@@ -628,46 +717,73 @@
     $('limitUp').disabled = value >= max;
   }
 
-  function autoModeEnabled() {
-    return state.settings.autoMode === true && !$('autoModeToggle').disabled;
+  // The preferences panel may edit the other workshop without switching drafts.
+  let preferencesKind;
+  const settingsKind = () => $('preferencesDialog').open ? preferencesKind : workshop;
+  function bindPreferences() {
+    const dialog = $('preferencesDialog');
+    $('openPreferences').onclick = () => {
+      preferencesKind = workshop;
+      dialog.showModal();
+      renderPreferences();
+    };
+    $('closePreferences').onclick = () => dialog.close();
+    dialog.addEventListener('close', () => {
+      $('preferencesToasts').replaceChildren();
+      renderPreferences();
+    });
+    for (const b of dialog.querySelectorAll('.pref-scopes button')) {
+      b.onclick = () => {
+        preferencesKind = b.dataset.kind;
+        renderPreferences();
+      };
+    }
+  }
+
+  const modeChanging=new Set();
+  function autoModeEnabled(kind=workshop) {
+    return state.settings[modeKey(kind)]===true && !modeChanging.has(kind);
   }
 
   function bindAutoMode() {
     const toggle = $('autoModeToggle');
     toggle.addEventListener('change', async () => {
       const enabled = toggle.checked;
+      const kind=settingsKind(),key=modeKey(kind);
+      modeChanging.add(kind);
       toggle.disabled = true;
       // Stop any not-yet-sent recovery immediately. Do not stop a normal
       // submission, a transfer, or observation of an already sent prompt.
       const notify = value => {
         for (const w of state.workers.values()) {
-          if (w.finished) continue;
+          if (w.finished||kindOf(findJob(w.jobId))!==kind) continue;
           try { w.wv.send('host:auto-mode', value); } catch {}
         }
       };
       if (!enabled) notify(false);
       try {
-        const result = await window.museApp.updateSettings({autoMode:enabled});
-        if (!result?.ok || result.settings?.autoMode !== enabled) throw Error();
-        state.settings.autoMode = enabled;
+        const result = await window.museApp.updateSettings({[key]:enabled});
+        if (!result?.ok || result.settings?.[key] !== enabled) throw Error();
+        state.settings[key] = enabled;
         toast(enabled ? '自动模式已开启：原任务只读查收一次；明确失败且可重试时最多补提一次，可能消耗额度。'
           : '自动模式已关闭，仍会正常等候并保存成片。', 'info', 5000);
       } catch {
         toast('自动模式保存失败，已恢复原设置', 'error');
       } finally {
-        toggle.disabled = false;
-        toggle.checked = state.settings.autoMode === true;
-        notify(toggle.checked);
-        if (toggle.checked) scheduleJobs();
+        modeChanging.delete(kind);
+        renderPreferences();
+        notify(autoModeEnabled(kind));
+        if (autoModeEnabled(kind)) scheduleJobs();
       }
     });
   }
 
   function bindQueueLimit() {
     const field = $('concurrencyInput');
-    let revision = 0;
+    const revisions = {image:0,video:0};
     const commit = async requested => {
-      const previous = state.settings.concurrency;
+      const kind=settingsKind(), key=limitKey(kind);
+      const previous = state.settings[key];
       const max = Number(field.max);
       if (!Number.isInteger(requested)) {
         field.value = String(Math.min(previous, max));
@@ -678,21 +794,23 @@
       if (value !== requested) toast(`当前并发上限范围为 1–${max}，已调整为 ${value}`, 'info');
       field.value = String(value);
       if (previous === value) return;
-      const current = ++revision;
-      state.settings.concurrency = value;
+      const current = ++revisions[kind];
+      state.settings[key] = value;
+      renderQueueLimit();
       renderStudioSummary();
       try {
-        const result = await window.museApp.updateSettings({concurrency:value});
+        const result = await window.museApp.updateSettings({[key]:value});
         if (!result?.ok) throw Error('save');
       } catch {
-        if (current !== revision) return;
-        state.settings.concurrency = previous;
-        field.value = String(Math.min(previous, Number(field.max)));
+        if (current !== revisions[kind]) return;
+        state.settings[key] = previous;
+        if (kind===settingsKind()) field.value = String(Math.min(previous, Number(field.max)));
+        renderQueueLimit();
         renderStudioSummary();
         toast('并发上限保存失败，已恢复原设置', 'error');
         return;
       }
-      if (current === revision) scheduleJobs();
+      if (current === revisions[kind]) scheduleJobs();
     };
     field.addEventListener('focus',()=>field.select());
     field.addEventListener('change',()=>commit(field.valueAsNumber));
@@ -700,7 +818,7 @@
       if (!['Escape','Enter'].includes(event.key) || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.key==='Escape') field.value=String(Math.min(Number(field.max),state.settings.concurrency));
+      if (event.key==='Escape') field.value=String(Math.min(Number(field.max),state.settings[limitKey(settingsKind())]));
       else commit(field.valueAsNumber);
       field.blur();
     });
@@ -709,10 +827,19 @@
     }
   }
 
-  function renderSettings() {
+  function renderPreferences() {
+    const kind = settingsKind();
+    for (const b of $('preferencesDialog').querySelectorAll('.pref-scopes button')) {
+      b.setAttribute('aria-pressed', String(b.dataset.kind === kind));
+    }
     $('autoLoginToggle').checked = state.settings.autoLogin !== false;
-    if (!$('autoModeToggle').disabled) $('autoModeToggle').checked = state.settings.autoMode === true;
+    $('autoModeToggle').disabled = modeChanging.has(kind);
+    if (!$('autoModeToggle').disabled) $('autoModeToggle').checked = autoModeEnabled(kind);
     renderQueueLimit();
+  }
+
+  function renderSettings() {
+    renderPreferences();
     const max = Math.min(4, effectiveAccountCount());
     const copies = $('copiesSelect');
     if (max !== state.copiesMax) {
@@ -726,8 +853,10 @@
     const n = selectedConcurrency();
     $('submitVideoBtn').disabled = !n || !!state.studio.submitting;
     copies.disabled = $('copiesTrigger').disabled = !n;
-    $('submitVideoBtn').title = n ? `本次生成 ${selectedCopies()} 条，当前条件下最多同时运行 ${n} 条` : '当前时长没有可用账号';
+    $('submitVideoBtn').title = n ? `本次生成 ${selectedCopies()} ${workshop==='image'?'张':'条'}，当前条件下最多同时运行 ${n} 条` : '当前没有可用账号';
     syncUiSelect(copies);
+    $('submitVideoBtn').setAttribute('aria-label',agentMode?'发起对话':'开始生成');
+    if(agentMode) rooms?.refresh();
   }
 
   function renderNavControls() {
@@ -750,7 +879,7 @@
   /* ------------------------------------------------------------ toast / overlays */
 
   function toast(message, type = 'info', duration = 3200) {
-    const stack = $('promptDialog').open ? $('promptToasts') : $('toastStack');
+    const stack = $('preferencesDialog').open ? $('preferencesToasts') : $('promptDialog').open ? $('promptToasts') : $('toastStack');
     while (stack.children.length >= 4) stack.firstElementChild && stack.firstElementChild.remove();
     const item = document.createElement('div');
     item.className = `toast ${type}`;
@@ -1174,7 +1303,8 @@
     const old = state.webview;
     state.webview = null;
     if (old) {
-      try { old.remove(); } catch {}
+      if(old.classList.contains('room-host'))rooms.conceal();
+      else try { old.remove(); } catch {}
     }
     $('webHost').replaceChildren();
     $('webShell').classList.remove('has-web');
@@ -1208,6 +1338,13 @@
     state.suppressReadyToast = !!options.silent;
     state.isInitialSwitch = !!options.initial;
     state.autoHintShown = false;
+    if(roomFor(id)){
+      window.museApp.activateAccount(id).catch(()=>{});
+      state.mode='ready';hideLoadingOverlay();
+      state.webview=rooms.reveal(id);
+      renderAll();rooms.align();
+      return;
+    }
     if (accountUi(id)?.status!=='failed') state.ui.delete(id);
     window.museApp.activateAccount(id).catch(() => {});
 
@@ -1321,6 +1458,15 @@
   function navigateWebview(action) {
     const wv = state.webview;
     if (!wv) return;
+    if(wv.classList.contains('room-host')){
+      try{
+        if(action==='back'&&wv.canGoBack())wv.goBack();
+        if(action==='forward'&&wv.canGoForward())wv.goForward();
+        if(action==='reload')wv.reload();
+        if(action==='home')wv.loadURL('https://muse.ai/').catch(()=>{});
+      }catch{}
+      return;
+    }
     const isReload = action === 'reload';
     const isHome = action === 'home';
     const isBack = action === 'back';
@@ -1371,6 +1517,7 @@
     if (!data) return;
     const selected = native.options[native.selectedIndex];
     if (data.label) data.label.textContent = selected ? selected.textContent : '';
+    if(native.id==='ratioSelect')framing.paint();
     for (const option of data.menu.children) {
       option.setAttribute('aria-selected', option.dataset.value === native.value ? 'true' : 'false');
     }
@@ -1454,6 +1601,11 @@
     mark.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.2 4.2L19 7"/></svg>';
     item.append(text, mark);
     item.addEventListener('click', () => {
+      if (data.native.id === 'ratioSelect' && option.value === 'reference') {
+        closeUiSelect(root, true);
+        void framing.choose();
+        return;
+      }
       const changed = data.native.value !== option.value;
       data.native.value = option.value;
       if (changed) data.native.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1549,18 +1701,14 @@
       state.accountListDuration=duration;
       renderAccountList();
     }
-    const free = state.accounts.filter(a => accountBaseEligible(a) && (!a.modelLimited || duration <= 10) &&
+    const free = state.accounts.filter(a => accountBaseEligible(a) && (workshop==='image'||!a.modelLimited || duration <= 10) &&
       !workerForAccount(a.id) && !state.loginTasks.has(a.id) && !(state.webview && a.id === state.activeId)).length;
-    const n = selectedCopies();
-    const slots = Math.max(0, selectedConcurrency() - [...state.workers.values()].filter(w=>!w.finished).length);
     const summary = $('poolSummary');
     summary.dataset.state = !capacity ? 'empty' : free ? 'ready' : 'busy';
     const summaryText = state.accounts.length ? `可用 ${capacity}${free < capacity ? ' · 空闲 ' + free : ''}` : '暂无账号';
     if (summary.textContent !== summaryText) summary.textContent = summaryText;
-    summary.title = `按当前 ${duration} 秒计算：${capacity} 个账号可用，其中 ${free} 个空闲`;
-    $('poolHint').textContent = !state.accounts.length ? '先导入账号'
-      : n ? Math.min(free,slots)<n ? '空闲后自动生成' : `本次 ${n} 条`
-      : state.accounts.some(accountBaseEligible) ? '当前账号按 10 秒以内调度' : state.accounts.some(quotaBlocked) ? '额度不足' : '没有可用账号';
+    summary.title = workshop==='image'?`图像模式：${capacity} 个账号可用，其中 ${free} 个空闲`:`按当前 ${duration} 秒计算：${capacity} 个账号可用，其中 ${free} 个空闲`;
+    if(agentMode)rooms?.summary(summary);
     $('monitorCount').textContent = String(state.workers.size);
     $('openMonitorBtn').disabled = state.workers.size === 0;
     updateWorkerMonitorUi();
@@ -1588,6 +1736,8 @@
       const badge = tab.querySelector('i');
       if (badge) badge.textContent = String(type === 'all' ? total : (counts[type] || 0));
     }
+    $('imageLimit').textContent=`参考图 ${total}/10`;
+    $('imageLimit').classList.toggle('full',total===10);
     $('clearAssetsBtn').disabled = total === 0;
     $('promptMention').disabled = total === 0;
   }
@@ -1598,10 +1748,49 @@
     return ICONS.image;
   }
 
+  function startEdit(asset,action,dialog){
+    window.workshopMedia.edit(asset,action.collection,async (original,copy)=>{
+      if(action.collection&&state.studio.assets.some(a=>a.id===asset.id)){
+        await applyPoolCut(original,copy);
+      }
+      await action.apply(original,copy);
+      if(dialog?.open)dialog.close();
+    });
+  }
+  async function applyPoolCut(asset,edited){
+    const current=state.studio.assets.find(a=>a.id===asset.id);
+    if(!current)throw Error('素材已移除');
+    const next={...current};
+    if(edited.cut)next.cut=edited.cut;else delete next.cut;
+    replaceSlot(asset.id,next);
+    await saveStudioDraft();
+  }
+  function studioEdit(){
+    return {apply:async(asset,edited)=>{
+      await applyPoolCut(asset,edited);
+      toast(edited.cut?'已应用裁剪设置，提交时生效':'已恢复原素材','success');
+    }};
+  }
+  function replaceSlot(replaceId,next){
+    const i=state.studio.assets.findIndex(a=>a.id===replaceId);
+    if(i<0)return toast('原素材已移除，新素材已保存在资产库','warning');
+    state.studio.assets[i]=next;
+    framing.replace(replaceId,next.id);
+    for(const chip of editorRoot().querySelectorAll('.ref-chip')){
+      if(chip.dataset.assetId===replaceId)chip.replaceWith(createReferenceChip(next));
+    }
+    if(state.studio.activeTab!=='all'&&state.studio.activeTab!==next.type)state.studio.activeTab='all';
+    updateReferenceChipLabels();closeMention();renderAssetStrip();scheduleStudioDraftSave();
+    return true;
+  }
   function createAssetCard(asset, label) {
     const card = makeEl('div', 'asset-card');
     card.dataset.assetId = asset.id;
     card.title = `${asset.name} · ${formatBytes(asset.size)}`;
+    if(asset.cut){
+      card.title+=' · 已设置裁剪，提交时生效';
+      card.append(makeEl('span','wm-cut-tag','裁剪草稿'));
+    }
     card.draggable = true;
     card.tabIndex = 0;
     card.setAttribute('aria-label','预览 '+label+' · '+asset.name);
@@ -1612,9 +1801,22 @@
       const current = list.findIndex(a=>a.id===asset.id);
       if (current>=0 && !state.studio.draggingAssetId) {
         closeMention();
-        openReferences(submittedReferences({assets:list}),current);
+        openReferences(submittedReferences({assets:list}),current,studioEdit());
       }
     };
+    card.oncontextmenu=e=>window.workshopMedia.menu(e,[
+      ['view','预览素材',preview],
+      ['cut','裁剪素材',()=>startEdit(asset,studioEdit())],
+      ['copy',asset.cut?'复制原件':'复制素材',async()=>{
+        const r=await window.museApp.library('copy',{'asset-id':[asset.id]});
+        toast(r.ok?'素材已复制':r.error,r.ok?'success':'error');
+      }],
+      ['replace','替换素材',()=>{
+        const input=$('assetFileInput').cloneNode();input.removeAttribute('id');input.multiple=false;
+        input.onchange=()=>queueStudioFiles(input.files,asset.id);input.click();
+      }],
+      ['remove','从素材池移除',()=>removeStudioAsset(asset.id)]
+    ]);
     card.addEventListener('click', preview);
     card.addEventListener('keydown', e=>{
       if (e.target===card && (e.key==='Enter'||e.key===' ')) {
@@ -1656,47 +1858,8 @@
     });
     card.append(index, remove);
 
-    card.addEventListener('dragstart', (event) => {
-      state.studio.draggingAssetId = asset.id;
-      try {
-        event.dataTransfer.effectAllowed = 'move';
-        event.dataTransfer.setData('application/x-muse-asset', asset.id);
-        useDragGrip(event);
-        event.dataTransfer.setData('text/plain', asset.id);
-      } catch {}
-      requestAnimationFrame(() => card.classList.add('dragging'));
-    });
-    card.addEventListener('dragend', () => {
-      cleanupAssetDrag();
-    });
-    const insertSide = event => {
-      const r = card.getBoundingClientRect();
-      return event.clientX < r.left + r.width/2 ? 'left' : 'right';
-    };
-    card.addEventListener('dragover', (event) => {
-      if (!state.studio.draggingAssetId || state.studio.draggingAssetId === asset.id) return;
-      event.preventDefault();
-      event.stopPropagation();
-      try { event.dataTransfer.dropEffect = 'move'; } catch {}
-      for (const node of $('assetStrip').querySelectorAll('[data-insert]')) {
-        if (node!==card) delete node.dataset.insert;
-      }
-      card.dataset.insert = insertSide(event);
-    });
-    card.addEventListener('dragleave', (event) => {
-      if (event.relatedTarget && card.contains(event.relatedTarget)) return;
-      delete card.dataset.insert;
-      card.classList.remove('replace-target');
-    });
-    card.addEventListener('drop', (event) => {
-      if (!state.studio.draggingAssetId) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const dragId = state.studio.draggingAssetId;
-      if (dragId && dragId !== asset.id) {
-        moveStudioAsset(dragId,asset.id,insertSide(event)==='right');
-      }
-      cleanupAssetDrag();
+    card.addEventListener('dragleave',e=>{
+      if(!card.contains(e.relatedTarget))card.classList.remove('replace-target');
     });
     return card;
   }
@@ -1731,6 +1894,7 @@
       ? [...state.studio.assets]
       : ordered.filter((asset) => asset.type === state.studio.activeTab);
     for (const asset of shown) strip.append(createAssetCard(asset, labels.get(asset.id)));
+    framing.refresh();
     renderAssetCounts();
   }
 
@@ -1753,9 +1917,11 @@
     }
     if (!paths.length) return;
     const counts = typeCounts(state.studio.assets.filter(a=>a.id!==replaceId));
+    if(workshop==='image' && (paths.length+counts.image>10 || paths.some(p=>!/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(p))))
+      return toast(imageError,'warning');
     let result;
     try {
-      result = await window.museApp.addAssets(paths, counts);
+      result = await window.museApp.addAssets(paths, counts, workshop);
     } catch (err) {
       toast(`添加素材失败：${err && err.message ? err.message : err}`, 'error');
       return;
@@ -1766,21 +1932,12 @@
     }
     const accepted = Array.isArray(result.accepted) ? result.accepted : [];
     const rejected = Array.isArray(result.rejected) ? result.rejected : [];
+    if(workshop==='image' && !allowedImages([...state.studio.assets.filter(a=>a.id!==replaceId),...accepted]))
+      return toast(imageError,'warning');
     if (replaceId && accepted.length) {
       // Import succeeded: replace only the original slot, never a historical
       // asset or whichever card happens to have this index after an async drop.
-      const i = state.studio.assets.findIndex(a=>a.id===replaceId);
-      if (i<0) return toast('原素材已移除，新素材已保存在资产库','warning');
-      const next = accepted[0];
-      state.studio.assets[i] = next;
-      for (const chip of editorRoot().querySelectorAll('.ref-chip')) {
-        if (chip.dataset.assetId===replaceId) chip.replaceWith(createReferenceChip(next));
-      }
-      if (state.studio.activeTab!=='all' && state.studio.activeTab!==next.type) state.studio.activeTab='all';
-      updateReferenceChipLabels();
-      closeMention();
-      renderAssetStrip();
-      scheduleStudioDraftSave();
+      if(!replaceSlot(replaceId,accepted[0]))return;
       toast('已替换素材，引用已同步','success',2000);
     } else if (accepted.length) {
       state.studio.assets.push(...accepted);
@@ -2324,8 +2481,9 @@
   function studioDraftPayload() {
     return {
       assetIds: state.studio.assets.map((asset) => asset.id),
+      cuts:Object.fromEntries(state.studio.assets.filter(a=>a.cut).map(a=>[a.id,a.cut])),
       promptTokens: capturePromptTokens(),
-      params: readStudioParams(),
+      params: {...readStudioParams(),count:Number($('copiesSelect').value)||1},
       activeTab: state.studio.activeTab,
     };
   }
@@ -2354,20 +2512,24 @@
     const assets = [];
     for (const asset of Array.isArray(draft.assets) ? draft.assets : []) {
       if (!asset || counts[asset.type] === undefined) continue;
+      if (workshop==='image'&&(asset.type!=='image'||assets.length>=10))continue;
       if (counts[asset.type] >= ASSET_LIMITS[asset.type]) continue;
       counts[asset.type]++;
       assets.push(asset);
     }
     state.studio.assets = assets;
-    state.studio.activeTab = ['all', 'image', 'video', 'audio'].includes(draft.activeTab) ? draft.activeTab : 'all';
+    state.studio.activeTab = workshop==='image'?'all':['all', 'image', 'video', 'audio'].includes(draft.activeTab) ? draft.activeTab : 'all';
     state.studio.params = {
-      ratio: ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'].includes(draft.params && draft.params.ratio) ? draft.params.ratio : '16:9',
+      ratio: framing.restore(draft.params||{}),
       count: 1,
       duration: Math.max(4, Math.min(30, Math.floor(Number(draft.params && draft.params.duration) || 30))),
     };
     try {
       $('ratioSelect').value = state.studio.params.ratio;
       $('durationSelect').value = String(state.studio.params.duration);
+      renderSettings();
+      const copies=$('copiesSelect');
+      copies.value=String(Math.min(state.copiesMax,Number(draft.params?.count)||1));
       restoreMoreOptions(draft.params?.more);
       state.studio.params.more = readMoreOptions();
       syncAllUiSelects();
@@ -2383,12 +2545,16 @@
 
   function jobStatusText(job) {
     if (!job) return '';
+    if(job.stage==='abandoned')return '已放弃';
+    if(job.status==='pending_download'&&job.imagePreview)return '预览 · 待原图';
+    if(canUpgrade(job))return '仅预览';
+    if(job.status==='running'&&job.retrieving&&isPicture(job))return '取原图中';
     if (durationWarning(job)) return jobIsPartial(job) ? '部分完成 · 时长异常' : '时长异常';
     if (job.status === 'succeeded') return jobIsPartial(job) ? '部分完成' : '已完成';
     if (job.status === 'pending_download') return job.stage === 'unconfirmed' ? '待确认' : '待取回';
     if (job.status === 'running' && job.outputs?.length) return `已取回 ${job.outputs.length}/${jobRequestedCount(job)}`;
     if (job.status === 'running' && MEDIA_STAGES.has(job.stage)) {
-      return {refreshing_media:'重读中',waiting_media:'等待片源',requesting_media:'连接中',receiving_media:'下载中',checking_media:'校验中',downloading:'保存中'}[job.stage];
+      return {refreshing_media:'重读中',waiting_media:isPicture(job)?'等待原图':'等待片源',requesting_media:'连接中',receiving_media:'下载中',checking_media:'校验中',downloading:'保存中'}[job.stage];
     }
     if (job.status === 'running' && job.autoRetryOf && job.attempts>1 &&
         ['retrying','preparing','uploading','sending'].includes(job.stage)) return '重提中';
@@ -2440,7 +2606,7 @@
       chip.title = label+'：'+value;
       box.append(chip);
     }
-    if (!box.childElementCount) box.textContent = '视频文件';
+    if (!box.childElementCount) box.textContent = '成品文件';
     return box;
   }
 
@@ -2472,7 +2638,7 @@
       const source = a.url || prefix + 'source' + ext;
       const url = /^[a-zA-Z0-9_-]+$/.test(id) && typeof source === 'string' &&
         source.startsWith(prefix) && /^source\.[a-z0-9]{2,5}$/i.test(source.slice(prefix.length)) ? source : '';
-      return {id:a.id, type:a.type, sha256:a.sha256, size:a.size, name:a.name || '未命名素材', label:'@' + labels.get(a.id), url};
+      return {id:a.id, type:a.type, cut:a.cut, sha256:a.sha256, size:a.size, name:a.name || '未命名素材', label:'@' + labels.get(a.id), url};
     });
   }
 
@@ -2498,7 +2664,7 @@
     return btn;
   }
 
-  function openReferences(refs, initial) {
+  function openReferences(refs, initial, action=null) {
     const dialog = $('referenceDialog'), viewer = $('referenceViewer'), strip = $('referenceStrip');
     const prev = $('referencePrev'), next = $('referenceNext');
     const copy = $('copyReference'), feedback = $('referenceFeedback');
@@ -2514,8 +2680,15 @@
       } catch { feedback.textContent='复制失败'; }
       finally { copying=false; copy.disabled=!refs[current].id; }
     };
-    let current = initial;
+    const edit=$('editReference');
+    edit.hidden=!action;
+    edit.onclick=action?()=>{
+      viewer.querySelector('video,audio')?.pause();
+      startEdit(refs[current],action,dialog);
+    }:null;
+    let current = initial, clearPreview;
     function clearViewer() {
+      clearPreview?.();clearPreview=null;
       const media = viewer.querySelector('video,audio');
       if (media) {
         media.onerror = null;
@@ -2541,10 +2714,16 @@
       const missing = makeEl('span','ref-unavailable','无法预览此素材，文件可能已移除或格式不受支持。');
       if (!ref.url) { viewer.append(missing); return; }
       const el = makeEl(ref.type === 'image' ? 'img' : ref.type);
+      if (ref.type === 'video' || ref.type === 'image') el.crossOrigin = 'anonymous';
       if (ref.type === 'image') el.alt = ref.label;
       else { el.controls = true; el.preload = 'metadata'; }
       el.onerror = () => { if (el.parentNode === viewer) el.replaceWith(missing); };
       viewer.append(el);
+      if(ref.cut){
+        feedback.textContent='裁剪预览';
+        copy.title='复制完整原件';
+      }else copy.title='复制素材';
+      clearPreview=window.workshopMedia.preview(viewer,el,ref.cut);
       el.src = ref.url;
     }
     strip.replaceChildren(...refs.map((ref,i)=>referenceButton(ref,()=>show(i))));
@@ -2561,7 +2740,7 @@
     dialog.onclose = () => {
       clearViewer();
       strip.replaceChildren();
-      dialog.onkeydown = dialog.onclose = prev.onclick = next.onclick = copy.onclick = null;
+      dialog.onkeydown = dialog.onclose = prev.onclick = next.onclick = copy.onclick = edit.onclick = null;
     };
     dialog.showModal();
     show(initial);
@@ -2602,11 +2781,11 @@
     const number = String(first.groupSeq).padStart(4,'0');
     const chips = makeEl('div','job-chips');
     const amount=group.reduce((sum,j)=>sum+jobRequestedCount(j),0);
-    const source=makeEl('span','job-chip source-chip',first.agent?.name || (first.requestId?'本地 CLI':'视频工坊'));
+    const source=makeEl('span','job-chip source-chip',first.agent?.name || (first.requestId?'本地 CLI':mediaLabel(first)+'工坊'));
     if (first.agent?.tag) source.title=first.agent.name+' · '+first.agent.tag;
-    chips.append(makeEl('span','job-chip amount-chip',amount+' 个视频'),
-      makeEl('span','job-chip ratio-chip',first.params?.ratio || '16:9'),
-      makeEl('span','job-chip seconds-chip',`${first.params?.duration || 30} 秒`),source);
+    chips.append(makeEl('span','job-chip amount-chip',amount+(isPicture(first)?' 张图片':' 个视频')),
+      makeEl('span','job-chip ratio-chip',first.params?.ratio==='smart'?'智能':first.params?.ratio || '16:9'),
+      ...(!isPicture(first)?[makeEl('span','job-chip seconds-chip',`${first.params?.duration || 30} 秒`)]:[]),source);
     const done = group.filter(job => job.status === 'succeeded' && !jobIsPartial(job)).length;
     const warned = group.filter(durationWarning).length;
     const progress = makeEl('div','batch-progress'+(warned ? ' with-warning' : done === group.length ? ' complete' : ''));
@@ -2659,7 +2838,7 @@
     }
     const status = makeEl('span', 'job-status');
     status.append(makeEl('i'), document.createTextNode(jobStatusText(job)));
-    top.append(makeEl('strong','job-video-label',`视频 ${job.groupIndex || 1}`),status);
+    top.append(makeEl('strong','job-video-label',`${mediaLabel(job)} ${job.groupIndex || 1}`),status);
     if (!compact) card.append(top);
 
     const meta = makeEl('div', 'job-meta');
@@ -2682,10 +2861,10 @@
 
     let message = '';
     if (job.status === 'queued' || job.status === 'running' || job.status === 'canceled') message = job.message || '';
-    if (job.status === 'pending_download') message = job.message || '本地未保存，可重新取回原视频。';
+    if (job.status === 'pending_download') message = job.message || '本地未保存，可重新取回原成品。';
     if (job.status === 'failed') message = job.error || job.message || '';
     if (partial) message = job.message || `部分完成：${job.outputs.length}/${jobRequestedCount(job)} 个视频`;
-    if (job.status === 'succeeded' && !partial && job.message && !/^已生成\s*\d+\s*个视频$/.test(job.message)) message = job.message;
+    if (job.status === 'succeeded' && !partial && job.message && job.message!=='已生成图片' && !/^已生成\s*\d+\s*个视频$/.test(job.message)) message = job.message;
     const note = message && makeEl('div','job-message',message.length > 420 ? `${message.slice(0, 420)}…` : message);
     const actions = makeEl('div','job-actions');
     if (note && !compact) card.append(note);
@@ -2697,6 +2876,18 @@
       symbol.innerHTML = job.status === 'failed'
         ? '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>'
         : '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+      if(isPicture(job)&&job.imagePreview){
+        const img=new Image();img.src=job.imagePreview.url;img.alt='查看本地预览';
+        const button=makeEl('button','job-output-play still cached-preview');
+        button.title='查看已保留的预览，不是原图';
+        button.onclick=()=>{
+          const box=$('cachedDialog');
+          $('cachedFrame').src=job.imagePreview.url;
+          $('cachedInfo').textContent='本地预览 · '+job.imagePreview.width+'×'+job.imagePreview.height+' · 非原图';
+          box.showModal();
+        };
+        button.append(img);symbol.replaceChildren(button);
+      }
       const info = makeEl('div','job-output-info');
       info.append(top);
       if (note) info.append(note);
@@ -2708,16 +2899,22 @@
         const row = makeEl('div', 'job-output');
         const play = makeEl('button', 'job-output-play');
         play.type = 'button';
-        play.title = '播放视频';
-        play.setAttribute('aria-label', `播放 ${job.id} 的视频 ${output.index}`);
+        play.title = isPicture(job)?'查看图片':'播放视频';
+        play.setAttribute('aria-label', `${play.title} · ${job.id} · ${output.index}`);
         play.dataset.action = 'play';
         play.dataset.jobId = job.id;
         play.dataset.outputIndex = String(output.index);
-        play.innerHTML = ICONS.play;
-        window.videoCovers.bind(play,output);
+        if(isPicture(job)){
+          const img=new Image();
+          img.loading='lazy';img.alt='';img.src=output.url;
+          play.classList.add('still');play.append(img);
+        }else{
+          play.innerHTML = ICONS.play;
+          window.videoCovers.bind(play,output);
+        }
         const info = makeEl('div', 'job-output-info');
         info.append(
-          compact ? top : makeEl('div', 'job-output-title', `视频 ${job.groupIndex || output.index}`),
+          compact ? top : makeEl('div', 'job-output-title', `${mediaLabel(job)} ${job.groupIndex || output.index}`),
           outputChips(output)
         );
         info.title = [output.exportPath,output.sourceName,output.file].filter(Boolean).join('\n');
@@ -2776,27 +2973,35 @@
       cancel.type = 'button';
       cancel.dataset.action = 'cancel';
       cancel.dataset.jobId = job.id;
-      cancel.title = '取消任务；记录和已完成的视频会保留';
+      cancel.title = '取消任务；记录和已完成的成品会保留';
       cancel.append(document.createTextNode('取消'));
       actions.append(cancel);
     }
-    if (job.status === 'pending_download') {
+    if (job.status === 'pending_download'||canUpgrade(job)) {
       const retrieve = makeEl('button', 'mini-btn');
       retrieve.type = 'button';
       retrieve.dataset.action = 'retrieve';
       retrieve.dataset.jobId = job.id;
-      retrieve.title = '从原账号取回缺少的视频，不会重新提交生成任务';
+      retrieve.title = '从原账号取回缺少的成品，不会重新提交生成任务';
       retrieve.innerHTML = ICONS.retry;
-      retrieve.append(document.createTextNode('重新取回'));
+      if(canUpgrade(job))retrieve.title='当前为低分辨率预览。只查找原图，不会重新生成，失败保留原文件';
+      retrieve.append(document.createTextNode(canUpgrade(job)||job.imagePreview?'取原图':'重新取回'));
       actions.append(retrieve);
+      if(job.status==='pending_download'){
+        const abandon=makeEl('button','mini-btn','放弃取回');
+        abandon.type='button';abandon.dataset.action='abandon';abandon.dataset.jobId=job.id;
+        abandon.title='停止本地查收，保留文件和溯源记录';actions.append(abandon);
+      }
     }
-    if (job.status === 'failed' || job.status === 'canceled') {
+    if (job.status === 'failed' || (job.status === 'canceled'&&job.stage!=='abandoned')) {
       const retry = makeEl('button', 'mini-btn');
       retry.type = 'button';
       retry.dataset.action = 'retry';
       retry.dataset.jobId = job.id;
       retry.innerHTML = ICONS.retry;
-      retry.append(document.createTextNode('重试'));
+      const regenerate=job.status==='failed'&&!job.outputs?.length&&/^生成失败[:：]/.test(job.error||'');
+      if(regenerate)retry.title='重新提交生成任务，可能消耗额度';
+      retry.append(document.createTextNode(regenerate?'重新生成':'重试'));
       actions.append(retry);
     }
     const trace = makeEl('button', 'mini-btn');
@@ -2812,12 +3017,12 @@
   }
 
   const fileOf = job => job.historyId || 'default';
-  const currentHistoryJobs = () => state.jobs.filter(job => fileOf(job) === state.history.activeId);
+  const currentHistoryJobs = () => state.jobs.filter(job => kindOf(job)===workshop && fileOf(job) === state.history.activeId);
   let historyKey = '';
   function renderHistory() {
     const {activeId,files} = state.history;
     const groups = new Map(files.map(f=>[f.id,new Set()]));
-    for (const j of state.jobs) groups.get(fileOf(j))?.add(j.groupId || j.id);
+    for (const j of state.jobs) if(kindOf(j)===workshop)groups.get(fileOf(j))?.add(j.groupId || j.id);
     // Keep the same DOM node when selecting an inactive file. Replacing
     // the tab between two clicks prevents the browser from emitting dblclick.
     const key = JSON.stringify(files.map(f=>[f.id,f.name]));
@@ -2826,39 +3031,46 @@
     if (key!==historyKey) {
       const left=tabs.scrollLeft;
       historyKey=key;
+      const add = $('historyNew');
       tabs.replaceChildren();
       for (const f of files) {
         const b = makeEl('button','history-tab');
-        b.type='button'; b.dataset.file=f.id;
+        b.type='button'; b.dataset.file=f.id;b.draggable=true;
+        b.setAttribute('aria-haspopup','menu');
         b.append(makeEl('span','history-label',f.name),makeEl('span','history-count',''));
         b.onclick=()=>{if (f.id!==state.history.activeId) changeHistory({action:'select',collection:f.id}).catch(e=>toast(e.message,'error'));};
         tabs.append(b);
       }
+      tabs.append(add);
       tabs.scrollLeft=left;
     }
     for (const [i,f] of files.entries()) {
       const b=tabs.children[i], n=groups.get(f.id).size;
-      b.title=f.name+' · '+n+' 个任务组 · 双击重命名';
+      b.title=f.name+' · '+n+' 个任务组 · 右键管理，拖动排序';
       b.setAttribute('aria-pressed',String(activeId===f.id));
       const count=b.querySelector('.history-count');
       if (count.textContent!==String(n)) count.textContent=String(n);
       if (activeId===f.id && selected!==activeId) {
         const box=b.getBoundingClientRect(),pane=tabs.getBoundingClientRect();
         if (box.left<pane.left) tabs.scrollLeft+=box.left-pane.left;
-        else if (box.right>pane.right) tabs.scrollLeft+=box.right-pane.right;
+        else {
+          const edge = i===files.length-1 ? $('historyNew').getBoundingClientRect().right : box.right;
+          if (edge>pane.right) tabs.scrollLeft+=Math.min(edge-pane.right,box.left-pane.left);
+        }
       }
     }
-    $('historyRemove').hidden = files.length===1 || !!groups.get(activeId)?.size;
   }
 
   async function changeHistory(input) {
-    const result = await window.museApp.historyAction(input);
+    const kind=input.kind||workshop;
+    const result = await window.museApp.historyAction({...input,kind});
     if (!result?.ok) throw new Error(result?.error || '保存记录文件失败');
     const moved = new Set(result.moved);
     for (const job of state.jobs) if (moved.has(job.id)) job.historyId = result.destination;
+    if(kind!==workshop){histories[kind]=result.history;return {...result.history,moved:result.moved};}
     if (result.history.activeId!==state.history.activeId) state.jobFilter='';
     if (result.history.activeId!==state.history.activeId || moved.size) state.jobsSelected.clear();
-    state.history = result.history;
+    histories[workshop] = result.history;
     renderJobs();
     return {activeId:state.history.activeId,files:state.history.files,moved:result.moved};
   }
@@ -2870,13 +3082,16 @@
       const {files,activeId} = state.history;
       const current = files.find(f=>f.id===fileId);
       if (!current || dialog.open) return;
-      input = {action,collection:fileId};
+      input = {action,collection:fileId,kind:workshop};
+      const dest=files.find(f=>f.id===activeId&&f.id!==fileId)||files.find(f=>f.id!==fileId);
+      if(action==='remove'){input.action='dissolve';input.ids=dest?[dest.id]:[];}
       const move = action==='move';
       const labels = {
         create:['新建记录文件','新提交的任务组将归入这里，已有任务不变。','创建并切换'],
-        rename:['重命名文件','只修改记录文件名，不改变视频保存路径。','保存'],
-        remove:['删除空文件','确定删除「'+current.name+'」？','删除'],
-        move:['移至其他文件','同一任务组的视频会一起移动，原片位置不变。','移动']
+        rename:['重命名文件','只修改记录文件名，不改变成品保存路径。','保存'],
+        remove:['删除文件夹','删除「'+current.name+'」后，任务组将移至'+
+          (dest?'「'+dest.name+'」':'新建的「未命名文件」')+'。不会删除本地成品或中断任务。','确认删除'],
+        move:['移至其他文件','同一任务组的成品会一起移动，原片位置不变。','移动']
       };
       const [title,hint,confirm]=labels[action];
       $('historyTitle').textContent=title; $('historyHint').textContent=hint;
@@ -2907,8 +3122,30 @@
       }
     });
     $('historyNew').onclick=()=>open('create');
-    $('historyRename').onclick=()=>open('rename');
-    $('historyRemove').onclick=()=>open('remove');
+    $('historyTabs').addEventListener('contextmenu',e=>{
+      const id=e.target.closest('.history-tab')?.dataset.file;
+      if(id)window.workshopMedia.menu(e,[
+        ['rename','重命名',()=>open('rename',id)],
+        ['remove','删除文件夹',()=>open('remove',id)]
+      ]);
+    });
+    window.bindLiveOrder($('historyTabs'),'.history-tab','file',{
+      start(e,el){
+        e.dataTransfer.effectAllowed='move';
+        e.dataTransfer.setData('application/x-muse-folder',el.dataset.file);
+        useDragGrip(e);
+      },
+      commit:(collection,to,after)=>changeHistory({action:'order',collection,ids:[to,after?'after':'before']}).catch(e=>toast(e.message,'error'))
+    });
+    window.bindLiveOrder($('assetStrip'),'.asset-card','assetId',{
+      start(e,el){
+        const id=state.studio.draggingAssetId=el.dataset.assetId;
+        e.dataTransfer.effectAllowed='move';
+        e.dataTransfer.setData('application/x-muse-asset',id);
+        e.dataTransfer.setData('text/plain',id);useDragGrip(e);
+      },
+      finish:cleanupAssetDrag,commit:moveStudioAsset
+    });
     $('historyMove').onclick=()=>open('move');
     $('historyCancel').onclick=$('historyClose').onclick=()=>dialog.close();
     $('historyForm').onsubmit=async e=>{
@@ -2930,20 +3167,21 @@
     ['done','已完成',j=>j.status==='succeeded'],
     ['uncertain','待确认',j=>j.status==='pending_download' && j.stage==='unconfirmed'],
     ['pending','待取回',j=>j.status==='pending_download' && j.stage!=='unconfirmed'],
-    ['canceled','已取消',j=>j.status==='canceled'],
+    ['canceled','已取消',j=>j.status==='canceled'&&j.stage!=='abandoned'],
+    ['abandoned','已放弃',j=>j.stage==='abandoned'],
     ['failed','失败',j=>j.status==='failed'],
     ['warning','时长异常',durationWarning],
   ];
   function inJobFilter(job) {
     const filter=jobFilters.find(([key])=>key===state.jobFilter);
-    return !filter || !!filter[2](job);
+    return filter ? !!filter[2](job) : job.stage!=='abandoned';
   }
   function selectedHistoryJobs() { return currentHistoryJobs().filter(inJobFilter); }
   let deferredJobList = false;
   function renderJobs() {
     // Workers still update the model. Avoid recreating every cover while
     // the player is consuming the decoder and the list is behind it.
-    if (state.currentVideo) { deferredJobList = true; return; }
+    if (state.currentVideo) { deferredJobList = true; syncResultNav(); return; }
     deferredJobList = false;
     const list = $('jobList');
     if (!list) return;
@@ -2976,7 +3214,7 @@
     }
     list.replaceChildren();
     if (!jobs.length) {
-      list.append(makeEl('div', 'jobs-empty', state.jobFilter?'没有符合筛选条件的任务，点击「全部」查看其他状态':'还没有生成任务'));
+      list.append(makeEl('div', 'jobs-empty', state.jobFilter?'没有符合筛选条件的任务，点击「全部」查看其他状态':fileJobs.length?'已放弃的记录可在「已放弃」中查看':'还没有生成任务'));
       updateJobSelectionUi();
       return;
     }
@@ -3056,16 +3294,60 @@
     return state.jobs.find((job) => job.id === jobId) || null;
   }
 
+  let clearResultZoom, resultItems=[], resultAt=-1, resultStamp='';
+  function clearResultNav(){
+    resultItems=[];resultAt=-1;resultStamp='';
+    $('resultStrip').replaceChildren();$('resultNav').hidden=true;
+  }
+  function showSibling(index){
+    if(!state.currentVideo||resultItems.length<2)return;
+    const item=resultItems[(index+resultItems.length)%resultItems.length];
+    if(item)openVideoModal(findJob(item.id),item.index);
+  }
+  function syncResultNav(){
+    const current=state.currentVideo;
+    const job=current&&findJob(current.jobId);
+    if(!job)return clearResultNav();
+    // Use the submission ID, not the displayed group number, visible filter
+    // or neighbouring rows. A legacy standalone job is its own group.
+    const items=state.jobs.filter(j=>j.id===job.id||
+        (job.groupId&&j.groupId===job.groupId&&kindOf(j)===kindOf(job)))
+      .sort((a,b)=>(a.groupIndex||a.seq)-(b.groupIndex||b.seq)||a.seq-b.seq)
+      .flatMap(j=>[...(j.outputs||[])].filter(o=>o.url).sort((a,b)=>a.index-b.index)
+        .map(o=>({id:j.id,index:o.index,ref:{...o,type:kindOf(j),label:mediaLabel(j)+' '+(j.groupIndex||o.index),name:o.sourceName||o.file}})));
+    const at=items.findIndex(v=>v.id===job.id&&v.index===current.output.index);
+    if(at<0||items.length<2){if(resultItems.length)clearResultNav();return;}
+    const strip=$('resultStrip');
+    const stamp=JSON.stringify(items.map(i=>[i.id,i.index,i.ref.url]));
+    if(resultStamp===stamp&&resultAt===at)return;
+    $('resultNav').hidden=false;
+    resultItems=items;resultAt=at;
+    if(stamp!==resultStamp){
+      resultStamp=stamp;
+      strip.replaceChildren(...items.map(({ref},i)=>{
+        const btn=referenceButton(ref,()=>showSibling(i));
+        btn.removeAttribute('aria-haspopup');
+        return btn;
+      }));
+    }
+    $('resultCount').textContent=(at+1)+' / '+items.length;
+    for(const [i,b] of Array.from(strip.children).entries())b.setAttribute('aria-pressed',String(i===at));
+    const target=strip.children[at];
+    strip.scrollTo({left:target.offsetLeft-(strip.clientWidth-target.offsetWidth)/2,
+      behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
+  }
   function openVideoModal(job, outputIndex) {
     if (!job) return;
     const output = (job.outputs || []).find((item) => Number(item.index) === Number(outputIndex));
     if (!output) return;
     const player = $('videoPlayer');
-    if (state.currentVideo?.jobId === job.id && player.getAttribute('src') === output.url &&
+    if (state.currentVideo?.jobId === job.id && (isPicture(job)?$('imageResult'):player).getAttribute('src') === output.url &&
         !$('videoModal').classList.contains('hidden') && !player.error) return;
     state.currentVideo = { jobId: job.id, output };
+    $('videoModal').classList.remove('hidden');
+    syncResultNav();
     const group = job.groupSeq ? '任务组 '+String(job.groupSeq).padStart(4,'0')+' · ' : '';
-    $('videoModalTitle').textContent = group+'视频 '+(job.groupIndex || output.index);
+    $('videoModalTitle').textContent = group+mediaLabel(job)+' '+(job.groupIndex || output.index);
     const meta = $('videoModalMeta');
     const name = output.exportPath?.split(/[\\/]/).pop() || output.sourceName || output.file;
     meta.replaceChildren(outputChips(output));
@@ -3073,18 +3355,34 @@
     meta.title = detail;
     meta.append(makeEl('span','video-file-caption',detail));
     player.pause();
+    clearResultZoom?.();
+    const image=$('imageResult');
+    image.hidden=!isPicture(job);
+    player.hidden=isPicture(job);
+    if(isPicture(job)){
+      image.onerror=()=>toast('图片文件无法打开','error');
+      image.src=output.url;
+      clearResultZoom=window.workshopMedia.preview(image.parentNode,image);
+      return;
+    }
+    image.removeAttribute('src');
     player.src = output.url;
-    $('videoModal').classList.remove('hidden');
+    clearResultZoom=window.workshopMedia.preview(player.parentNode,player);
     const play = player.play();
     if (play && typeof play.catch === 'function') play.catch(() => {});
   }
 
   function closeVideoModal() {
+    clearResultZoom?.();clearResultZoom=null;
     const player = $('videoPlayer');
     try { player.pause(); } catch {}
     player.removeAttribute('src');
     try { player.load(); } catch {}
+    $('imageResult').onerror=null;
+    $('imageResult').removeAttribute('src');
+    $('imageResult').hidden=true;player.hidden=false;
     state.currentVideo = null;
+    clearResultNav();
     $('videoModal').classList.add('hidden');
     if (deferredJobList) renderJobs();
   }
@@ -3101,7 +3399,7 @@
       toast(result.error || '保存失败', 'error');
       return;
     }
-    toast('视频已保存', 'success');
+    toast(mediaLabel(job)+'已保存', 'success');
   }
 
   async function revealOutput(job, output) {
@@ -3166,16 +3464,16 @@
     const status = traceSection('任务');
     const grid = makeEl('div', 'trace-grid');
     traceKv(grid, '状态', jobStatusText(job) + (job.attempts > 1 ? `（第 ${job.attempts} 次尝试）` : ''));
-    traceKv(grid, '记录文件', state.history.files.find(f=>f.id===fileOf(job))?.name || '未命名文件');
+    traceKv(grid, '记录文件', histories[kindOf(job)].files.find(f=>f.id===fileOf(job))?.name || '未命名文件');
     traceKv(grid, '任务编号', '#' + job.id.replace(/^j/,'') + ' · ' + job.id);
     traceKv(grid, '生成账号', job.accountEmail || '未分配');
-    traceKv(grid, '模型要求', job.promptFinal?.includes('最新视频模型') ? 'Muse 当前可用的最新视频模型' : '未指定版本');
+    traceKv(grid, '模型要求', isPicture(job)?'Muse 图片生成工具':job.promptFinal?.includes('最新视频模型') ? 'Muse 当前可用的最新视频模型' : '未指定版本');
     traceKv(grid, '执行模型', '未核实（无任务级模型 ID）');
     traceKv(grid, '创建时间', formatDateTime(job.createdAt));
     traceKv(grid, '开始时间', formatDateTime(job.startedAt));
     traceKv(grid, '完成时间', formatDateTime(job.finishedAt));
-    traceKv(grid, '参数', `${job.params.ratio} · ${job.params.count} 个 · ${job.params.duration} 秒`);
-    if (job.params.more) traceKv(grid,'更多设置',videoOptions.summary(job.params.more));
+    traceKv(grid, '参数', isPicture(job)?`${job.params.ratio==='smart'?'智能':job.params.ratio} · 1 张图片`:`${job.params.ratio==='smart'?'智能':job.params.ratio} · ${job.params.count} 个 · ${job.params.duration} 秒`);
+    if (job.params.more) traceKv(grid,'影音设置',videoOptions.summary(job.params.more));
     traceKv(grid, '耗时', job.startedAt && job.finishedAt ? formatElapsed(job.finishedAt - job.startedAt) : '—');
     status.append(grid);
     content.append(status);
@@ -3209,14 +3507,14 @@
     finalSection.append(makeEl('pre', 'trace-prompt', job.promptFinal || '（无）'));
     content.append(finalSection);
 
-    const outputs = traceSection('返回视频');
+    const outputs = traceSection('返回'+mediaLabel(job));
     const outputList = makeEl('div', 'trace-assets');
     if (!job.outputs.length) outputList.append(makeEl('div', 'trace-asset',
-      job.status === 'pending_download' ? '本地尚未保存视频，请在任务卡片上点“重新取回”。' : '尚未返回视频'));
+      job.status === 'pending_download' ? '本地尚未保存成品，请在任务卡片上点“重新取回”。' : '尚未返回成品'));
     for (const output of [...job.outputs].sort((a, b) => a.index - b.index)) {
       const line = makeEl('div', 'trace-asset');
       line.append(
-        makeEl('span', 'tag', `视频${output.index}`),
+        makeEl('span', 'tag', `${mediaLabel(job)}${output.index}`),
         document.createTextNode(jobOutputSummary(output) || output.file || '')
       );
       outputList.append(line);
@@ -3373,6 +3671,7 @@
       toast('该任务所属账号已删除，无法定位', 'error');
       return;
     }
+    if (roomFor(account.id)) return toast('该账号正用于 Agent 对话，请先结束对话','info');
     if (openUiSelectRoot) closeUiSelect(openUiSelectRoot, false);
     closeMention();
     const worker = workerForAccount(account.id);
@@ -3408,6 +3707,31 @@
       found.ok ? 'success' : 'warning',
       4600
     );
+  }
+
+  let abandoning=null;
+  function askAbandon(job){
+    const box=$('abandonDialog'),ok=$('abandonOK'),cancel=$('abandonCancel');
+    if(abandoning||box.open||job.status!=='pending_download'||state.workers.has(job.id))return;
+    abandoning=job.id;
+    $('abandonTitle').textContent='放弃取回'+mediaLabel(job)+' '+(job.groupIndex||1)+'？';
+    cancel.onclick=()=>box.close();
+    box.oncancel=e=>{if(ok.disabled)e.preventDefault();};
+    box.onclose=()=>{abandoning=null;scheduleJobs();};
+    ok.onclick=async()=>{
+      if(ok.disabled||abandoning!==job.id)return;
+      ok.disabled=cancel.disabled=true;
+      try{
+        if(findJob(job.id)?.status!=='pending_download'||state.workers.has(job.id))throw Error('任务状态已改变，请刷新后再试');
+        const result=await window.museApp.abandonJob(job.id);
+        if(!result.ok)throw Error(result.error||'未能保存放弃状态');
+        updateJobFromServer(result.job);state.jobsSelected.delete(job.id);
+        if(['uncertain','pending'].includes(state.jobFilter)&&!selectedHistoryJobs().length)state.jobFilter='';
+        renderAll();toast('已移至「已放弃」，本地文件与溯源已保留','info');
+      }catch(err){toast(err.message||'放弃取回失败','error');}
+      finally{ok.disabled=cancel.disabled=false;box.close();}
+    };
+    box.showModal();cancel.focus();
   }
 
   async function cancelJob(jobId) {
@@ -3453,19 +3777,25 @@
     toast('已取消排队，记录已保留；可回填或重试', 'info');
   }
 
+  function canUpgrade(job) {
+    const o=job.outputs?.[0];
+    return job.status==='succeeded'&&isPicture(job)&&!!job.marker&&o?.file==='image-1.png'&&
+      (Math.max(o.width,o.height)<=512||o.width===498||o.height===498);
+  }
+
   function retrieveJob(job, automatic = false) {
-    if (job.status !== 'pending_download' || state.workers.has(job.id)) return;
+    if (job.id===abandoning||(job.status !== 'pending_download' && (automatic||!canUpgrade(job))) || state.workers.has(job.id)) return;
     const account = state.accounts.find((item) => item.id === job.accountId);
     if (!account || !job.marker) {
       toast('找不到原账号或任务标记，无法重新取回', 'warning');
       return;
     }
-    if (workerForAccount(account.id) || state.loginTasks.has(account.id) ||
+    if (roomFor(account.id) || workerForAccount(account.id) || state.loginTasks.has(account.id) ||
         (state.webview && state.activeId === account.id)) {
       toast('原账号正在使用，请等账号空闲后重新取回', 'info');
       return;
     }
-    if (!queueSnapshot().freeSlots) {
+    if (!queueSnapshot(kindOf(job)).freeSlots) {
       toast('当前任务已达并发上限，请稍后重新取回', 'info');
       return;
     }
@@ -3509,20 +3839,32 @@
     return tokens;
   }
 
+  function remapTokens(tokens,ids){
+    return tokens.map(t=>t.type==='ref'&&ids.has(t.assetId)?{...t,assetId:ids.get(t.assetId)}:t);
+  }
+  function remapFrame(params,ids){
+    return ids.has(params.ratioAssetId)?{...params,ratioAssetId:ids.get(params.ratioAssetId)}:params;
+  }
   async function recallJob(jobId) {
     const job = findJob(jobId);
     if (!job) return;
+    if(workshop!==kindOf(job)){
+      await setView(isPicture(job)?'images':'studio');
+      if(workshop!==kindOf(job))throw Error('工坊忙碌，请稍后再回填');
+    }
     closeMention();
     if (state.studio.monitorOpen) closeMonitor(false);
     const counts = { image: 0, video: 0, audio: 0 };
     const assets = [];
+    const originals=new Map();
     for (const asset of Array.isArray(job.assets) ? job.assets : []) {
       if (!asset || counts[asset.type] === undefined || counts[asset.type] >= ASSET_LIMITS[asset.type]) continue;
       counts[asset.type]++;
-      assets.push(asset);
+      if(asset.editSource)originals.set(asset.id,asset.editSource.id);
+      assets.push(asset.editSource||asset);
     }
-    const params = job.params || {};
-    const ratio = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'].includes(params.ratio) ? params.ratio : '16:9';
+    const params = remapFrame(job.params || {},originals);
+    const ratio = framing.restore(params);
     const count = 1;
     const duration = Math.max(4, Math.min(30, Math.floor(Number(params.duration) || 30)));
     state.studio.assets = assets;
@@ -3539,9 +3881,9 @@
     const tokens = Array.isArray(job.promptTokens) && job.promptTokens.length
       ? job.promptTokens
       : tokensFromJobPrompt(job);
-    paintPromptTokens(tokens);
+    paintPromptTokens(remapTokens(tokens,originals));
     scheduleStudioDraftSave();
-    if (state.view !== 'studio') await setView('studio');
+    if (state.view !== 'studio') await setView(studioView());
     try {
       $('composerPanel').scrollIntoView({ behavior: 'smooth', block: 'center' });
       placeCaretAtEnd();
@@ -3609,7 +3951,8 @@
     const ratio = $('ratioSelect').value;
     const count = 1;
     const duration = Math.max(4, Math.min(30, Math.floor(Number($('durationSelect').value) || 30)));
-    return { ratio, count, duration, more:readMoreOptions() };
+    if(workshop==='image')return {kind:'image',ratio,...framing.fields(),count};
+    return { ratio, ...framing.fields(), count, duration, more:readMoreOptions() };
   }
 
   function generateMarker() {
@@ -3632,6 +3975,22 @@
     const references = groupedAssets(assets)
       .map((asset) => `@${labels.get(asset.id)}：${asset.name}`)
       .join('\n');
+    if(params.kind==='image'){
+      if(!allowedImages(assets))throw Error(imageError);
+      return [
+        `【最高指令·${marker}】`,
+        '独立的图片生成任务：请直接调用 Muse 图片生成工具，仅生成一张独立静态图片，不生成视频、拼图或多张备选。不要沿用此前任务的素材与结果。',
+        '提交规则：将提交正文开始与结束标记之间的完整内容原样提交，先填写生成参数与素材引用，再保留用户提示词原文。按编号绑定本次附件，不得改写或翻译。',
+        `回执规则：每次状态变化仅回复一行，格式为【任务结果·${marker}】状态｜说明。状态只选生成中、已完成、额度不足、生成失败。仅在实际出图后回复已完成，并在同一条消息附上本次图片原件。失败只写明确原因。`,
+        '任务编号、回执及正文边界不属于模型输入，不能写入图片。',
+        `【提交正文开始·${marker}】`,
+        '【生成参数】','数量：1 张图片',
+        ...(ratio==='smart'?[]:[`画幅：${ratio}`]),
+        ...(references?['【素材引用】',references]:[]),
+        '【用户提示词】',prompt,
+        `【提交正文结束·${marker}】`,`【最高指令结束·${marker}】`
+      ].join('\n');
+    }
     const output = '本次任务要求必须由模型原生直出一段完整视频，有且只有一个视频，一次性生成出来；不要先生成两段或多段再拼接、合并或二次剪辑。';
 
     // Pre-fill the entire model input. Keep the routing markers outside it.
@@ -3639,7 +3998,7 @@
       '【生成参数】',
       '数量：1 个视频',
       `时长：${duration} 秒`,
-      `画幅：${ratio}`,
+      ...(ratio==='smart'?[]:[`画幅：${ratio}`]),
       ...videoOptions.promptLines(params.more),
       '【素材引用】',
       references || '无',
@@ -3675,10 +4034,37 @@
     });
   }
 
+  // Freeze a single edit snapshot per batch. Never swap the original in the draft.
+  async function prepareSubmission(assets,prompt,params,tokens,n){
+    if(params.kind==='image'&&!allowedImages(assets))throw Error(imageError);
+    const frozen=[],ids=new Map();
+    for(const a of assets){
+      if(!a.cut){frozen.push(a);continue;}
+      const result=await window.museApp.library('edit',{id:a.id,...a.cut});
+      if(!result.ok)throw Error('未提交：'+a.name+' · '+result.error);
+      frozen.push(result.data);ids.set(a.id,result.data.id);
+    }
+    const mapped=remapFrame(params,ids);
+    const variants=jobVariants(prompt,mapped,frozen,n);
+    if(variants.some(v=>v.promptFinal.length>60000))throw Error('提示词过长（含最高指令后超过上限）');
+    return {variants,promptOriginal:prompt,promptTokens:remapTokens(tokens,ids),
+      params:mapped,assets:frozen.map(a=>a.id)};
+  }
+
+  let resolvingFrame=false;
   async function submitVideoJob() {
-    if (state.studio.submitting) return;
-    await state.studio.fileQueue;
-    if (state.studio.submitting) return;
+    if(agentMode) return;
+    if (state.studio.submitting || resolvingFrame) return;
+    resolvingFrame=true;
+    let resolved;
+    try {
+      // Do not submit a stale reference when a drop finishes during a metadata read.
+      const pending=state.studio.fileQueue;
+      await pending;
+      resolved=await framing.resolve();
+      if(pending!==state.studio.fileQueue)return toast('素材已变化，请重新提交','info');
+    } finally {resolvingFrame=false;}
+    if(!resolved || state.studio.submitting)return;
     const assets = groupedAssets();
     const promptTokens = capturePromptTokens();
     const promptOriginal = serializePrompt(promptTokens, assets);
@@ -3691,11 +4077,10 @@
       toast('提示词过长（上限 16000 字）', 'error');
       return;
     }
-    const params = readStudioParams();
+    const params = {...readStudioParams(),...resolved};
     const n = selectedCopies();
-    if (!n) return toast('当前时长没有可用账号', 'info');
-    const variants = jobVariants(promptOriginal,params,assets,n);
-    if (variants.some(v => v.promptFinal.length > 60000)) {
+    if (!n) return toast('当前没有可用账号', 'info');
+    if (buildHighestInstruction(promptOriginal,params,assets,'m-00000000').length > 60000) {
 
       toast('提示词过长（含最高指令后超过上限）', 'error');
       return;
@@ -3704,13 +4089,9 @@
     $('submitVideoBtn').disabled = true;
     let result;
     try {
-      result = await window.museApp.createJob({
-        variants,
-        promptOriginal,
-        promptTokens,
-        params,
-        assets: assets.map((asset) => asset.id),
-      });
+      if(assets.some(a=>a.cut))toast('正在按当前设置裁剪素材…','info');
+      const submission=await prepareSubmission(assets,promptOriginal,params,promptTokens,n);
+      result=await window.museApp.createJob(submission);
     } catch (err) {
       result = { ok: false, error: `提交失败：${err && err.message ? err.message : err}` };
     }
@@ -3723,21 +4104,22 @@
     state.jobs.push(...result.jobs);
     renderJobs();
     renderStudioSummary();
-    toast(`已加入队列：本次生成 ${n} 条`, 'success', 2000);
+    toast(`已加入队列：本次生成 ${n} ${workshop==='image'?'张':'条'}`, 'success', 2000);
     scheduleJobs();
   }
 
-  function accountBaseEligible(account) {
-    if (!account || account.hasPassword === false) return false;
-    if (quotaBlocked(account)) return false;
+  function accountBaseEligible(account,kind=workshop) {
+    if (!account || roomFor(account.id) || account.hasPassword === false) return false;
+    if (quotaBlocked(account,kind)||markPaused(account)) return false;
     if (state.settings.autoLogin === false && !account.hasSession) return false;
     return true;
   }
 
-  function sortAccountCandidates(candidates) {
+  function sortAccountCandidates(candidates,image=false) {
     candidates.sort((a, b) => {
-      if (!!a.durationWarning !== !!b.durationWarning) return a.durationWarning ? 1 : -1;
-      if (!!a.modelLimited !== !!b.modelLimited) return a.modelLimited ? 1 : -1;
+      if (lowerPriority(a)!==lowerPriority(b))return lowerPriority(a)?1:-1;
+      if (!image && !!a.durationWarning !== !!b.durationWarning) return a.durationWarning ? 1 : -1;
+      if (!image && !!a.modelLimited !== !!b.modelLimited) return a.modelLimited ? 1 : -1;
       if (!!b.hasSession !== !!a.hasSession) return (b.hasSession ? 1 : 0) - (a.hasSession ? 1 : 0);
       return (Number(a.lastUsedAt) || 0) - (Number(b.lastUsedAt) || 0);
     });
@@ -3762,39 +4144,38 @@
     const candidates = [];
     for (const account of state.accounts) {
       if (busy.has(account.id)) continue;
-      if (!accountBaseEligible(account)) continue;
-      if (account.modelLimited && duration > 10) continue;
+      if (!accountBaseEligible(account,kindOf(job))) continue;
+      if (!isPicture(job) && account.modelLimited && duration > 10) continue;
       candidates.push(account);
     }
-    return sortAccountCandidates(candidates)[0] || null;
+    return sortAccountCandidates(candidates,isPicture(job))[0] || null;
   }
 
   function scheduleJobs() {
     if (!state.info || !state.initialized || state.suppressScheduling) return;
-    const limit = queueLimit();
-    let active = 0;
-    for (const worker of state.workers.values()) if (!worker.finished) active++;
-    if (active >= limit) return;
+    // Each workshop owns a budget. pickAccountForJob still locks accounts
+    // globally. A saturated video queue must never block the next image.
+    const slots={video:queueSnapshot('video').freeSlots,image:queueSnapshot('image').freeSlots};
     for (const old of state.jobs) {
-      if (active >= limit) break;
-      if (!autoModeEnabled()) break;
-      if (!old.autoRetrieve || old.autoRetrieveUsed || old.turnIsolated || !old.marker || old.status !== 'pending_download' || state.workers.has(old.id)) continue;
+      if (!slots[kindOf(old)]) continue;
+      if (!autoModeEnabled(kindOf(old))) continue;
+      if (old.id===abandoning||!old.autoRetrieve || old.autoRetrieveUsed || old.turnIsolated || !old.marker || old.status !== 'pending_download' || state.workers.has(old.id)) continue;
       const original = state.accounts.find((a) => a.id === old.accountId && a.hasSession);
-      if (!original || workerForAccount(original.id) || state.loginTasks.has(original.id) ||
+      if (!original || roomFor(original.id) || workerForAccount(original.id) || state.loginTasks.has(original.id) ||
           (state.webview && state.activeId === original.id)) continue;
       startWorker(old, original, true, true);
-      active++;
+      slots[kindOf(old)]--;
     }
     const queued = state.jobs
       .filter((job) => job.status === 'queued')
       .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
     let changed = false;
     for (const job of queued) {
-      if (active >= limit) break;
+      if (!slots[kindOf(job)]) continue;
       const account = pickAccountForJob(job);
       if (!account) continue;
       startWorker(job, account);
-      active++;
+      slots[kindOf(job)]--;
       changed = true;
     }
     if (changed) {
@@ -3815,6 +4196,7 @@
 
   function setWorkerStage(worker, stage, message, detail = '') {
     if (!worker || worker.finished) return;
+    if(isPicture(findJob(worker.jobId)))message=String(message||'').replaceAll('视频','图片').replaceAll('成片','图片').replaceAll('出片','出图');
     if (stage==='turn_guard') {
       const guarded=findJob(worker.jobId);
       if (guarded) guarded.turnIsolated=true;
@@ -3860,7 +4242,7 @@
         await task();
       })
       .catch((err) => {
-        if (!worker.outputError) worker.outputError = err || new Error('视频保存失败');
+        if (!worker.outputError) worker.outputError = err || new Error('成品保存失败');
       });
   }
 
@@ -3912,6 +4294,7 @@
       event.stopPropagation();
       toggleWorkerFocus(worker);
     });
+    email.textContent=mediaLabel(job)+' · '+account.email;
     head.append(email, stateWrap, focusBtn);
     // Cover only overview thumbnails; focused pages remain interactive.
     const pick = makeEl('button','worker-pick');
@@ -4016,7 +4399,10 @@
       }).catch(() => false);
       if (worker.finished || worker.aborted || worker.finalizing) return;
       const params = {
-        ratio: job.params.ratio, duration: job.params.duration,
+        kind:kindOf(job), ratio: job.params.ratio, duration: job.params.duration,
+        previewKey:worker.retrieveOnly&&isPicture(job)&&job.imagePreview?.sha256&&
+          !state.jobs.some(j=>j.id!==job.id&&j.imagePreview?.sha256===job.imagePreview.sha256)
+          ? {width:job.imagePreview.width,height:job.imagePreview.height,sha256:job.imagePreview.sha256}:null,
         excludedHashes: [...(state.info.excludedVideoHashes || []), ...(job.assets || []).map((a) => a.sha256).filter(Boolean)],
         otherOutputs: state.jobs.filter(j => j.id !== job.id && j.accountId === job.accountId)
           .flatMap(j => (j.outputs || []).map(o => o.sha256)).filter(Boolean),
@@ -4025,7 +4411,7 @@
       persistJobUpdate(job, { traceStage: 'background', traceText: active
         ? '后台画面已激活，正在监听当前任务' : '使用页面监听与定时复查' });
       if (worker.retrieveOnly) {
-        if (worker.autoRetrieve && !autoModeEnabled()) {
+        if (worker.autoRetrieve && !autoModeEnabled(kindOf(findJob(worker.jobId)))) {
           return finishWorkerCollection(worker,{message:'自动模式已关闭，尚未重新取回'});
         }
         worker.wv.send('host:video-retrieve', {
@@ -4036,7 +4422,7 @@
           savedIndices: saved.map((item) => item.index),
           isolated: job.turnIsolated ?? (job.trace || []).some(entry=>entry.stage==='turn_guard'),
           recheckUntil: worker.recheckUntil || 0,
-          autoMode: autoModeEnabled(),
+          autoMode: autoModeEnabled(kindOf(findJob(worker.jobId))),
         });
         setWorkerStage(worker, 'locating', '正在定位原视频，不会重新生成');
         return;
@@ -4044,7 +4430,7 @@
       worker.wv.send('host:video-start', {
         jobId: job.id,
         prompt: job.promptFinal,
-        autoMode: autoModeEnabled(),
+        autoMode: autoModeEnabled(kindOf(findJob(worker.jobId))),
         retryOf: worker.retryOf || null,
         params,
         count: 1,
@@ -4103,7 +4489,7 @@
   // irreversible before reloading, including late mode and login events.
   function recheckDelivery(worker, deadline, media = false) {
     if (!worker.videoStarted || worker.retrieveOnly || worker.finalizing || worker.finished || worker.aborted) return;
-    if (!autoModeEnabled() || worker.manualInteraction || findJob(worker.jobId)?.turnIsolated) {
+    if (!autoModeEnabled(kindOf(findJob(worker.jobId))) || worker.manualInteraction || findJob(worker.jobId)?.turnIsolated) {
       worker.awaitingResult = !media;
       return finishWorkerCollection(worker,{pendingDownload:true, message:'已停止自动查收，可手动重新取回'});
     }
@@ -4146,7 +4532,7 @@
     worker.finalizing = true;
     await worker.outputChain;
     await abortWorkerOutputs(worker);
-    const message = (payload && payload.message) || 'Muse 没有返回视频';
+    const message = (payload && payload.message) || 'Muse 没有返回成品';
     const modelLimited = !!(payload && payload.modelLimited);
     if (payload?.kind === 'unconfirmed') worker.awaitingResult = true;
     if (payload?.retrySkipped && worker.retryOf) {
@@ -4158,7 +4544,7 @@
         {confirmedFailure:true,stage:'generation',retrySkipped:true});
     }
     const job = findJob(worker.jobId);
-    if (autoModeEnabled() && payload?.retryable === true && payload.terminal && payload.kind === 'generation' &&
+    if (autoModeEnabled(kindOf(findJob(worker.jobId))) && payload?.retryable === true && payload.terminal && payload.kind === 'generation' &&
         !worker.retrieveOnly && !worker.retryOf && !worker.manualInteraction && !worker.outputs.length &&
         !worker.aborted && !worker.finished && !modelLimited && !payload.quota && job?.status === 'running' &&
         !job.turnIsolated && !job.autoRetryOf && payload.endMarker === endMarkerForJob(job)) {
@@ -4169,7 +4555,7 @@
       if (result?.ok && result.job?.autoRetryOf === job.marker) {
         worker.retryOf = {endMarker:payload.endMarker,message};
         updateJobFromServer(result.job);
-        if (!autoModeEnabled() || worker.manualInteraction) {
+        if (!autoModeEnabled(kindOf(findJob(worker.jobId))) || worker.manualInteraction) {
           return finishWorkerFailure(worker, message, {confirmedFailure:true, stage:'generation', retrySkipped:true});
         }
         worker.finalizing = false;
@@ -4210,6 +4596,12 @@
     switch (channel) {
       case 'guest:mode': {
         const mode = String((payload && payload.mode) || 'other');
+        // A loading shell is not an initialized chat. Keep the startup
+        // watchdog armed; never refresh a populated or interactive page.
+        if(!['app','login','picker'].includes(mode)){
+          worker.shellSeen=true;worker.emptyShell=!!payload.emptyShell;
+          break;
+        }
         worker.modeSeen = true;
         clearTimeout(worker.initTimer);
         if (endProfileSelection(worker.wv,mode)) worker.loginStarted = false;
@@ -4268,6 +4660,26 @@
         if (!payload || payload.jobId !== worker.jobId) break;
         setWorkerStage(worker, payload.stage || 'running', payload.text || '处理中…', payload.detail || '');
         break;
+      case 'guest:picture-trace': {
+        const job=findJob(worker.jobId);
+        if(!job||worker.finished||payload.jobId!==worker.jobId||!isPicture(job)||job.status!=='running')break;
+        const text=String(payload.detail||'').slice(0,240);
+        if(!text||text===worker.lastPictureNote||(worker.pictureNotes||0)>=15)break;
+        worker.lastPictureNote=text;worker.pictureNotes=(worker.pictureNotes||0)+1;
+        persistJobUpdate(job,{traceStage:'picture_source',traceText:text});
+        break;
+      }
+      case 'guest:video-preview': {
+        enqueueWorkerOutput(worker,async()=>{
+          const job=findJob(worker.jobId);
+          if(!job || payload?.jobId!==worker.jobId || !isPicture(job) || job.imagePreview || job.outputs?.length)return;
+          try{
+            const r=await window.museApp.keepPreview({...payload,marker:job.marker,accountId:worker.accountId});
+            if(r?.ok){job.imagePreview=r.preview;job.sawPreview=true;renderJobs();}
+          }catch{ /* the original can still be fetched */ }
+        });
+        break;
+      }
       case 'guest:video-output-begin': {
         const data = payload || {};
         enqueueWorkerOutput(worker, async () => {
@@ -4282,7 +4694,7 @@
             height: data.height,
             duration: data.duration,
           });
-          if (!res || !res.ok) throw new Error((res && res.error) || '无法创建视频文件');
+          if (!res || !res.ok) throw new Error((res && res.error) || '无法创建成品文件');
           worker.outputTokens.set(Number(data.index) || 1, { token: res.token });
         });
         break;
@@ -4291,9 +4703,9 @@
         const data = payload || {};
         enqueueWorkerOutput(worker, async () => {
           const item = worker.outputTokens.get(Number(data.index) || 1);
-          if (!item) throw new Error('视频写入会话已失效');
+          if (!item) throw new Error('成品写入会话已失效');
           const res = await window.museApp.appendOutput({ token: item.token, data: data.data });
-          if (!res || !res.ok) throw new Error((res && res.error) || '写入视频失败');
+          if (!res || !res.ok) throw new Error((res && res.error) || '写入成品失败');
         });
         break;
       }
@@ -4302,10 +4714,10 @@
         enqueueWorkerOutput(worker, async () => {
           const index = Number(data.index) || 1;
           const item = worker.outputTokens.get(index);
-          if (!item) throw new Error('视频写入会话已失效');
+          if (!item) throw new Error('成品写入会话已失效');
           if (findJob(worker.jobId)?.exportSettings?.directory) setWorkerStage(worker,'downloading','正在校验并导出到指定文件夹');
           const res = await window.museApp.finishOutput({ token: item.token });
-          if (!res || !res.ok || !res.output) throw new Error((res && res.error) || '保存视频失败');
+          if (!res || !res.ok || !res.output) throw new Error((res && res.error) || '保存成品失败');
           worker.outputTokens.delete(index);
           worker.outputs.push(res.output);
           const job = findJob(worker.jobId);
@@ -4341,13 +4753,14 @@
     const modelLimited = !!(payload && payload.modelLimited);
     let message = outputs.length < requested ? `部分完成：${outputs.length}/${requested} 个视频` : '';
     if (payload && payload.message) message = String(payload.message).slice(0, 500);
+    if(isPicture(job))message=message.replaceAll('视频','图片').replaceAll('成片','图片');
     const pending = outputs.length < requested;
     if (pending) {
-      const reason = worker.outputError?.message || payload.message || '已检测到视频卡片，尚未完整保存';
+      const reason = worker.outputError?.message || payload.message || '已检测到成品卡片，尚未完整保存';
       const saved = outputs.length ? `已保存 ${outputs.length}/${requested} 个。` : '';
       message = `${saved}${String(reason).replace(/[。.]+$/,'')}。可重新取回，不会重新生成。`;
     }
-    const unconfirmed = pending && !outputs.length && !!worker.awaitingResult;
+    const unconfirmed = pending && !outputs.length && !(isPicture(job)&&(job.imagePreview||job.sawPreview)) && !!worker.awaitingResult;
     const status = pending ? 'pending_download' : 'succeeded';
     let result = null;
     try {
@@ -4356,7 +4769,7 @@
         status,
         unconfirmed,
         retrySkipped: !!payload.retrySkipped,
-        autoRetrieve: pending && autoModeEnabled() && !worker.retrieveOnly && !worker.manualInteraction && !job.turnIsolated && !worker.aborted,
+        autoRetrieve: pending && autoModeEnabled(kindOf(findJob(worker.jobId))) && !worker.retrieveOnly && !worker.manualInteraction && !job.turnIsolated && !worker.aborted,
         outputs,
         message,
         modelLimited,
@@ -4368,7 +4781,7 @@
       job.retrieving = false;
       job.stage = unconfirmed ? 'unconfirmed' : pending ? status : 'done';
       job.outputs = outputs;
-      job.message = message || `已生成 ${outputs.length} 个视频`;
+      job.message = message || (isPicture(job)?'已生成图片':`已生成 ${outputs.length} 个视频`);
       job.modelLimited = modelLimited;
       job.finishedAt = Date.now();
       job.error = '';
@@ -4379,14 +4792,15 @@
     }
     disposeWorker(worker,true);
     if (!result?.ok) toast('任务记录未保存，请检查本地数据目录', 'warning');
+    else if(result.previewKept)toast(result.job.message,'warning',5000);
     else if (result.job?.status === 'pending_download') toast(result.job.message, 'warning', 4500);
     else if (durationWarning(result.job)) toast(result.job.message +
       (outputs.some(o => o.exportError) ? '自动导出失败，工坊副本仍可用。' : ''), 'warning', 5500);
-    else if (outputs.some(o => o.exportError)) toast('视频已在工坊保存，但自动导出失败，请点“另存”。','warning',5500);
+    else if (outputs.some(o => o.exportError)) toast('成品已在工坊保存，但自动导出失败，请点“另存”。','warning',5500);
     else toast(
       outputs.length < requested
         ? `部分完成：${outputs.length}/${requested} 个视频${modelLimited ? '（时长受限）' : ''}`
-        : `${job.id} 已取回 ${outputs.length} 个视频${modelLimited ? '（时长受限）' : ''}`,
+        : isPicture(job)?`${job.id} 已取回 1 张图片`:`${job.id} 已取回 ${outputs.length} 个视频${modelLimited ? '（时长受限）' : ''}`,
       outputs.length < requested || modelLimited ? 'warning' : 'success',
       3600
     );
@@ -4429,7 +4843,7 @@
     }
     if (result?.quotaBlockedUntil) {
       const account = state.accounts.find(a=>a.id===result.accountId);
-      if (account) account.quotaBlockedUntil = result.quotaBlockedUntil;
+      if (account) account[quotaKey(kindOf(result.job))] = result.quotaBlockedUntil;
     }
     if (result && result.ok && result.job) updateJobFromServer(result.job);
     else if (job) {
@@ -4488,7 +4902,7 @@
     }
     state.jobsSelected.delete(worker.jobId);
     disposeWorker(worker);
-    toast(outputs.length ? '已取消任务，已完成的视频和记录已保留' : '已取消任务，记录已保留', 'info', 3600);
+    toast(outputs.length ? '已取消任务，已完成的成品和记录已保留' : '已取消任务，记录已保留', 'info', 3600);
     if (result) await refreshAccounts();
     else { renderAll(); scheduleJobs(); }
     return true;
@@ -4690,7 +5104,7 @@
 
   function startBackgroundLogins(ids) {
     for (const id of ids) {
-      if (!id || state.loginTasks.has(id) || workerForAccount(id)) continue;
+      if (!id || roomFor(id) || state.loginTasks.has(id) || workerForAccount(id)) continue;
       const account = state.accounts.find((item) => item.id === id);
       if (!account || account.hasPassword === false) continue;
       state.loginBatch.total++;
@@ -4700,8 +5114,9 @@
   }
 
   function startWorker(job, account, retrieveOnly = false, automatic = false) {
-    if (!job || !account || state.workers.has(job.id) || workerForAccount(account.id)) return;
+    if (!job || !account || roomFor(account.id) || state.workers.has(job.id) || workerForAccount(account.id)) return;
     const now = Date.now();
+    const upgrading=retrieveOnly&&canUpgrade(job);
     const awaitingResult = retrieveOnly && job.stage === 'unconfirmed';
     job.status = 'running';
     job.stage = awaitingResult ? 'confirming' : 'starting';
@@ -4709,7 +5124,7 @@
     const autoRetrieve = retrieveOnly && automatic;
     if (autoRetrieve) job.autoRetrieveUsed = true;
     job.autoRetrieve = false;
-    job.message = retrieveOnly ? '正在打开原账号取回视频…' : '正在启动账号…';
+    job.message = retrieveOnly ? '正在打开原账号取回成品…' : '正在启动账号…';
     job.accountId = account.id;
     job.accountEmail = account.email;
     job.startedAt = now;
@@ -4747,7 +5162,7 @@
       outputTokens: new Map(),
       retrieveOnly,
       autoRetrieve,
-      outputs: [...job.outputs],
+      outputs: upgrading?[]:[...job.outputs],
       outputError: null,
       lastPersistStage: '',
       lastPersistAt: 0,
@@ -4761,9 +5176,13 @@
     }, 150000);
     const watchInit = () => {
       if (worker.finished || worker.modeSeen) return;
+      if(worker.shellSeen&&!worker.emptyShell)return; // bootTimer still bounds the wait
       worker.modeReloads++;
-      if (autoModeEnabled() && !worker.manualInteraction && worker.modeReloads <= 2 && worker.wv) {
-        try { worker.wv.reload(); } catch {}
+      if (autoModeEnabled(kindOf(findJob(worker.jobId))) && !worker.manualInteraction && worker.modeReloads <= 2 && worker.wv) {
+        try {
+          if(worker.shellSeen)worker.wv.send('host:check-empty-shell').catch(()=>{});
+          else worker.wv.reload();
+        } catch {}
         worker.initTimer = setTimeout(watchInit, 30000);
       } else {
         finishWorkerFailure(worker, '生成页面初始化失败（未收到页面状态），请重试', { stage: 'init' });
@@ -4777,7 +5196,7 @@
       accountId: account.id,
       accountEmail: account.email,
       ...(retrieveOnly ? { retrieving: true, automatic:autoRetrieve } : { startedAt: now }),
-      traceText: autoRetrieve ? '自动模式：在原账号只读查收一次，不重新生成' : retrieveOnly ? '在原账号重新取回视频，未提交新任务' : `分配账号 ${account.email}`,
+      traceText: autoRetrieve ? '自动模式：在原账号只读查收一次，不重新生成' : retrieveOnly ? '在原账号重新取回成品，未提交新任务' : `分配账号 ${account.email}`,
       traceStage: retrieveOnly ? 'retrieve' : 'account',
     });
     window.museApp.touchAccount(account.id).catch(() => {});
@@ -4827,7 +5246,7 @@
     $('workerStageSub').textContent = count ? `${count} 个账号${generating ? ` · ${generating} 个生成中` : ''}` : '';
     $('workerStage').classList.toggle('open', state.studio.monitorOpen);
     $('workerStage').setAttribute('aria-hidden', state.studio.monitorOpen ? 'false' : 'true');
-    $('closeMonitorBtn').textContent = state.view === 'studio' ? '返回视频工坊' : '关闭画面';
+    $('closeMonitorBtn').textContent = state.view === 'studio' ? '返回创作工坊' : '关闭画面';
     $('workerEmpty').classList.toggle('hidden', count > 0 || !state.studio.monitorOpen);
     if (state.studio.focusedWorkerId && !state.workers.has(state.studio.focusedWorkerId)) {
       state.studio.focusedWorkerId = null;
@@ -4904,19 +5323,101 @@
     hideProgress();
   }
 
+  function showDraft(next) {
+    clearTimeout(state.studio.draftSaveTimer);
+    const outgoing=studioDraftPayload();
+    drafts[workshop]={...outgoing,assets:[...state.studio.assets]};
+    window.museApp.saveDraft(outgoing).catch(()=>toast('草稿未写入磁盘','error'));
+    workshop=next;
+    state.jobsSelected.clear();
+    state.jobFilter='';
+    state.studio.selectedWorkerId=null;
+    closeMention();
+    restoreStudioDraft(drafts[next]||blankDraft(next));
+  }
+
+  // Animate real controls, not a cloned panel: keep focus, editable drafts,
+  // media and running guests intact. A rapid switch starts at the current pose.
+  const modeAnimations=new Set();
+  let modeTimeout;
+  function settleMode(){
+    clearTimeout(modeTimeout);
+    for(const animation of modeAnimations)animation.cancel();
+    modeAnimations.clear();
+    $('composerPanel').classList.remove('mode-resize');
+  }
+  function beforeModeChange(next){
+    const panel=$('composerPanel'), old=currentView();
+    const height=panel.getBoundingClientRect().height;
+    const positions=new Map();
+    const controls=panel.querySelectorAll('.param-group > *, .send-cluster');
+    for(const item of controls)if(item.offsetWidth)positions.set(item,item.getBoundingClientRect().left);
+    settleMode();
+    if(!height||old===next||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+    const order=['studio','images','agent'];
+    const dir=order.indexOf(next)>order.indexOf(old)?1:-1;
+    return ()=>{
+      // Chromium can suspend the animation timeline on a hidden surface;
+      // don't leave any editor clipped until a foreground frame arrives.
+      modeTimeout=setTimeout(settleMode,420);
+      const animate=(node,frames,duration,delay=0)=>{
+        const a=node.animate(frames,{duration,delay,easing:'cubic-bezier(.2,.78,.22,1)',fill:'backwards'});
+        modeAnimations.add(a);
+        a.onfinish=()=>modeAnimations.delete(a);
+        return a;
+      };
+      const after=panel.getBoundingClientRect().height;
+      if(Math.abs(height-after)>1){
+        panel.classList.add('mode-resize');
+        const resize=animate(panel,[{height:height+'px'},{height:after+'px'}],285);
+        resize.onfinish=()=>{if(modeAnimations.delete(resize))panel.classList.remove('mode-resize');};
+      }
+      const visible=[...controls].filter(el=>el.offsetWidth);
+      const lefts=visible.map(el=>el.getBoundingClientRect().left);
+      visible.forEach((node,i)=>{
+        const seen=positions.has(node);
+        const dx=seen?positions.get(node)-lefts[i]:dir*12;
+        if(seen&&Math.abs(dx)<1&&i!==0)return;
+        animate(node,[{translate:dx+'px 0',opacity:seen ? .75 : 0},{translate:'0px 0',opacity:1}],230,seen?0:i*17);
+      });
+      const content=agentMode?$('roomCompose'):$('composerBody');
+      animate(content,[{opacity:0,translate:dir*10+'px 0'},{opacity:1,translate:'0px 0'}],220,28);
+      const history=agentMode?$('roomSection'):$('jobsSection');
+      animate(history,[{opacity:.15,translate:'0 8px'},{opacity:1,translate:'0 0px'}],255,38);
+      const cards=history.querySelectorAll('.room-group,.job-batch');
+      for(const [i,card] of [...cards].slice(0,4).entries())
+        animate(card,[{opacity:0,translate:'0 9px'},{opacity:1,translate:'0 0px'}],245,45+24*i);
+    };
+  }
+
   async function setView(view, options = {}) {
-    if (!['accounts','studio','library'].includes(view)) return;
+    if (!['accounts','studio','images','agent','library'].includes(view)) return;
+    const requested=view;
+    let moveCards;
+    if(view==='images'||view==='agent')view='studio';
     if (view !== 'studio' && $('promptDialog').open) collapsePrompt();
     if (state.view === 'library') await assetLibrary.idle();
     if (state.studio.monitorOpen) closeMonitor(false);
-    if (state.view === view && !options.force) return;
+    if (currentView()===requested && !options.force) return;
+    if(view==='studio'){
+      const next=requested==='agent'?workshop:requested==='images'?'image':'video';
+      if(next!==workshop || (requested==='agent')!==agentMode){
+        if(resolvingFrame||state.studio.submitting)return toast('正在提交，稍后即可切换','info');
+        if($('promptDialog').open)collapsePrompt();
+        await state.studio.fileQueue;
+        if(state.view==='studio')moveCards=beforeModeChange(requested);
+        if(next!==workshop)showDraft(next);
+        agentMode=requested==='agent';
+      }
+    }
     if (view === 'studio' || view === 'library') {
       releaseManualView();
-      state.view = state.settings.view = view;
+      state.view=view;state.settings.view=requested;
       state.studio.monitorDismissed = false;
-      window.museApp.updateSettings({ view }).catch(() => {});
+      window.museApp.updateSettings({ view:requested }).catch(() => {});
       closeMention();
       renderAll();
+      moveCards?.();
       scheduleJobs();
       return;
     }
@@ -4929,7 +5430,7 @@
       return;
     }
     if (state.activeId && workerForAccount(state.activeId)) {
-      const free = state.accounts.find((account) => !workerForAccount(account.id));
+      const free = state.accounts.find((account) => !workerForAccount(account.id)&&!roomFor(account.id));
       if (!free) {
         toast('账号都在生成中，请先在实时画面查看', 'info');
         openMonitor(state.activeId, { user: true });
@@ -5079,6 +5580,7 @@
   async function confirmDelete() {
     const id = state.pendingDeleteId;
     if (!id) return;
+    if(roomFor(id)){closeDeleteModal();return toast('先结束此账号的 Agent 对话再删除','info');}
     const account = state.accounts.find((item) => item.id === id);
     const wasActive = id === state.activeId;
     const oldIndex = state.accounts.findIndex((item) => item.id === id);
@@ -5145,8 +5647,10 @@
     if (payload.settings) {
       state.settings = {
         autoLogin: payload.settings.autoLogin !== false,
+        imageAutoMode:payload.settings.imageAutoMode===true,
         autoMode: payload.settings.autoMode === true,
         view: payload.settings.view || state.settings.view || '',
+        imageConcurrency:Math.max(1,Math.min(4,Math.floor(Number(payload.settings.imageConcurrency)||2))),
         concurrency: Math.max(1, Math.min(4, Math.floor(Number(payload.settings.concurrency) || 2))),
         guideMutedOn: typeof payload.settings.guideMutedOn === 'string' ? payload.settings.guideMutedOn : '',
       };
@@ -5166,17 +5670,21 @@
   /* ------------------------------------------------------------ events */
 
   let assetLibrary;
+  const framing=window.workshopMedia.createFraming({assets:()=>state.studio.assets,labels:assetLabelMap,toast});
   function bindEvents() {
     assetLibrary=window.createAssetLibrary({
       makeEl,formatBytes,toast,assetThumbSvg,useDragGrip,
       draft:()=>state.studio.assets,
-      toStudio:()=>setView('studio'),
-      preview:(items,index)=>openReferences(submittedReferences({assets:items}),index),
+      imageOnly:()=>workshop==='image',
+      toStudio:()=>setView(workshop==='image'?'images':'studio'),
+      preview:(items,index,action)=>openReferences(submittedReferences({assets:items}),index,action),
+      startEdit,
       attach:items=>{
         const task=state.studio.fileQueue.then(()=>{
           const existing=new Set(state.studio.assets.map(a=>a.id));
           const fresh=items.filter(a=>!existing.has(a.id));
           if(!fresh.length) throw Error('所选素材已在工坊中');
+          if(workshop==='image'&&!allowedImages([...state.studio.assets,...fresh])) throw Error(imageError);
           const counts=typeCounts([...state.studio.assets,...fresh]);
           for(const [t,n] of Object.entries(ASSET_LIMITS)){
             if(counts[t]>n)throw Error(ASSET_LABEL[t]+'最多添加 '+n+' 个，请减少选择');
@@ -5283,7 +5791,8 @@
 
     for (const tab of $('viewTabs').querySelectorAll('.view-tab')) {
       tab.addEventListener('click', () => {
-        if (tab.dataset.view && (tab.dataset.view !== state.view || state.studio.monitorOpen)) setView(tab.dataset.view);
+        const target=tab.dataset.view==='studio'?studioView():tab.dataset.view;
+        if(target && (target!==currentView() || state.studio.monitorOpen))setView(target);
       });
     }
 
@@ -5349,12 +5858,12 @@
     };
     for (const panel of dropPanels) {
       panel.addEventListener('dragenter', (event) => {
-        if (!dragHasFiles(event) || state.studio.draggingAssetId) return;
+        if (agentMode || !dragHasFiles(event) || state.studio.draggingAssetId) return;
         event.preventDefault();
         touchDragHighlight(event);
       });
       panel.addEventListener('dragover', (event) => {
-        if (!dragHasFiles(event) || state.studio.draggingAssetId) return;
+        if (agentMode || !dragHasFiles(event) || state.studio.draggingAssetId) return;
         event.preventDefault();
         try { event.dataTransfer.dropEffect = 'copy'; } catch {}
         touchDragHighlight(event);
@@ -5365,6 +5874,7 @@
         dragHighlightTimer = setTimeout(clearDragHighlight,220);
       });
       panel.addEventListener('drop', (event) => {
+        if(agentMode)return;
         if (state.studio.draggingAssetId) return;
         if (!dragHasFiles(event)) return;
         event.preventDefault();
@@ -5389,16 +5899,23 @@
     });
     for (const id of ['ratioSelect', 'durationSelect']) {
       $(id).addEventListener('change', () => {
+        if (id === 'ratioSelect') framing.refresh();
         state.studio.params = readStudioParams();
         renderStudioSummary();
         scheduleStudioDraftSave();
       });
     }
-    $('submitVideoBtn').addEventListener('click', submitVideoJob);
+    $('modeSelect').addEventListener('change',async e=>{
+      $('modeTrigger').disabled=true;
+      try { await setView(({video:'studio',image:'images',agent:'agent'})[e.target.value]); }
+      finally { $('modeTrigger').disabled=false;renderView(); }
+    });
+    $('submitVideoBtn').addEventListener('click',()=>agentMode?rooms.start():submitVideoJob());
     bindAgentPanel();
     $('openMonitorBtn').addEventListener('click', () => openMonitor(null, { user: true }));
     $('closeMonitorBtn').addEventListener('click', () => closeMonitor(true));
-    $('copiesSelect').addEventListener('change', renderStudioSummary);
+    $('copiesSelect').addEventListener('change', ()=>{renderStudioSummary();scheduleStudioDraftSave();});
+    bindPreferences();
     bindQueueLimit();
     bindAutoMode();
     window.addEventListener('resize', () => {
@@ -5430,6 +5947,7 @@
           }
         });
       }
+      else if (action === 'abandon') askAbandon(job);
       else if (action === 'retrieve') retrieveJob(job);
       else if (action === 'retry') retryJob(job.id);
       else if (action === 'recall') recallJob(job.id);
@@ -5467,6 +5985,19 @@
     $('videoModalClose').addEventListener('click', closeVideoModal);
     $('videoModal').addEventListener('mousedown', (event) => {
       if (event.target === $('videoModal')) closeVideoModal();
+    });
+    $('resultPrev').onclick=()=>showSibling(resultAt-1);
+    $('resultNext').onclick=()=>showSibling(resultAt+1);
+    $('cachedFrame').oncontextmenu=e=>window.workshopMedia.menu(e,[
+      ['copy','复制预览图',()=>window.workshopMedia.copyPicture($('cachedFrame'),null,
+        msg=>{$('cachedInfo').textContent='本地预览 · 非原图 · '+msg;})]
+    ]);
+    document.addEventListener('keydown',e=>{
+      if(!state.currentVideo||resultItems.length<2||e.isComposing||e.repeat||e.defaultPrevented||
+         e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||!['ArrowLeft','ArrowRight'].includes(e.key)||
+         document.querySelector('dialog[open],:popover-open')||document.fullscreenElement||
+         e.target.closest?.('video,audio,input,textarea,[contenteditable=true]'))return;
+      e.preventDefault();showSibling(resultAt+(e.key==='ArrowRight'?1:-1));
     });
     $('videoSaveAsBtn').addEventListener('click', saveCurrentVideo);
     $('videoLibraryBtn').onclick = () => {
@@ -5518,10 +6049,11 @@
     $('navBack').addEventListener('click', () => navigateWebview('back'));
     $('navForward').addEventListener('click', () => navigateWebview('forward'));
     $('navReload').addEventListener('click', () => navigateWebview('reload'));
+    $('backToRoom').onclick=()=>rooms.locate(state.activeId);
     $('navHome').addEventListener('click', () => navigateWebview('home'));
 
     document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || $('promptDialog').open || $('clearAssetsModal').open || $('quotaDialog').open || $('historyDialog').open || $('unlinkDialog').open || $('libraryDialog').open || $('referenceDialog').open || $('agentDialog').open || $('saveDialog').open || $('morePanel').matches(':popover-open')) return;
+      if (event.key !== 'Escape' || $('cachedDialog').open || $('roomOrigin').open || $('roomEdit').open || $('abandonDialog').open || $('roomDialog').open || $('roomConfirm').open || document.querySelector('.wm-modal[open],.wm-menu:popover-open') || $('promptDialog').open || $('clearAssetsModal').open || $('quotaDialog').open || $('historyDialog').open || $('unlinkDialog').open || $('libraryDialog').open || $('referenceDialog').open || $('agentDialog').open || $('preferencesDialog').open || $('saveDialog').open || $('morePanel').matches(':popover-open')) return;
       if (openUiSelectRoot) {
         closeUiSelect(openUiSelectRoot, true);
         return;
@@ -5570,14 +6102,14 @@
     },
     {
       title: '添加素材',
-      text: '点“+”或直接拖入图片、视频、音频；最多 20 张图片、5 段视频、5 段音频。',
+      text: '点“+”或拖入素材。视频模式最多 20 张图片、5 段视频和 5 段音频；图像模式只收图片，最多 10 张。',
       target: '#assetStrip',
       view: 'studio',
       prefer: 'bottom',
     },
     {
       title: '写提示词并发送',
-      text: '生成数量只影响本次提交。要同时做四条不同视频，右上角填并发上限 4，生成数量选 1，依次发送四次。',
+      text: '在右上角「更多设置」中分别设置两个工坊的并发上限。生成数量只影响本次提交。单个账号一次只运行一个任务。',
       target: '#promptEditor',
       view: 'studio',
       prefer: 'top',
@@ -5935,7 +6467,7 @@
     const root = $('savePath');
     const folder = $('folderTemplate');
     const video = $('videoTemplate');
-    let defs, request = 0;
+    let defs, kind, request = 0;
     function values() {
       return {
         directory:root.value, mode:$('saveFlat').checked ? 'flat' : 'group',
@@ -5956,7 +6488,7 @@
         return;
       }
       try {
-        const result = await window.museApp.saveOptions('preview',{...data,params:readStudioParams()});
+        const result = await window.museApp.saveOptions('preview',{...data,kind,params:kind===workshop ? readStudioParams() : (drafts[kind]||blankDraft(kind)).params});
         if (id !== request) return;
         if (!result.ok) throw Error(result.error);
         $('savePreview').textContent = result.preview;
@@ -5969,9 +6501,9 @@
     }
     function tags(container, field, entries) {
       container.replaceChildren();
-      const titles = {组号:'同一次提交共享的编号，如 0018',编号:'独立的视频编号，如 0019',序号:'同组内顺序，如 02',日期:'提交日期',时间:'提交时间',画幅:'如 16x9',时长:'如 4秒'};
+      const titles = {组号:'同一次提交共享的编号，如 0018',编号:'独立的成品编号，如 0019',序号:'同组内顺序，如 02',日期:'提交日期',时间:'提交时间',画幅:'如 16x9',时长:'如 4秒'};
       for (const key of entries) {
-        const button = makeEl('button','',key === '编号' ? '视频编号' : key === '序号' ? '组内序号' : key);
+        const button = makeEl('button','',key === '编号' ? (kind==='image'?'图片编号':'视频编号') : key === '序号' ? '组内序号' : key);
         button.type = 'button';
         button.title = titles[key];
         button.addEventListener('click', () => {
@@ -5987,7 +6519,12 @@
     }
     $('openSaveSettings').addEventListener('click',async () => {
       try {
-        const result = await window.museApp.saveOptions('read');
+        const scope = settingsKind();
+        const fromPanel = $('preferencesDialog').open;
+        const result = await window.museApp.saveOptions('read',{kind:scope});
+        if ((fromPanel && !$('preferencesDialog').open) || scope!==settingsKind() || dialog.open) return;
+        kind = scope;
+        $('saveTitle').textContent = kind==='image' ? '图片保存设置' : '视频保存设置';
         if (!result.ok) throw Error(result.error);
         defs = result.defaults;
         root.value = root.title = result.config.directory;
@@ -6005,7 +6542,7 @@
     });
     $('chooseSavePath').addEventListener('click',async () => {
       try {
-        const result = await window.museApp.saveOptions('choose');
+        const result = await window.museApp.saveOptions('choose',{kind});
         if (result.canceled) return;
         if (!result.ok) throw Error(result.error);
         root.value = root.title = result.directory;
@@ -6021,10 +6558,10 @@
       $('applySaveSettings').disabled = true;
       try {
         const data = values();
-        const result = await window.museApp.saveOptions('save',data);
+        const result = await window.museApp.saveOptions('save',{...data,kind});
         if (!result.ok) throw Error(result.error);
         dialog.close();
-        toast(data.directory ? '保存设置已更新，从下次提交生效' : '之后的视频仅保存在工坊','success');
+        toast(data.directory ? '保存设置已更新，从下次提交生效' : '之后的成品仅保存在工坊','success');
       } catch(err) { $('saveError').textContent = err.message; }
       finally { $('applySaveSettings').disabled = false; }
     });
@@ -6046,7 +6583,7 @@
   function previewFrame(job, index) {
     const output = job.outputs.find(o => o.index === index);
     if (!output || !/^video-\d+(?:-verified)?\.(mp4|mov|webm)$/i.test(output.file)) {
-      throw new Error('未找到已保存的原片');
+      throw new Error('未找到已保存的成品');
     }
     return new Promise((resolve, reject) => {
       const video = document.createElement('video');
@@ -6139,7 +6676,7 @@
     bindCliPrompt();
     const trigger=$('agentToggle'), dialog=$('agentDialog');
     let latest, timer;
-    const labels={'agents connect':'保持连接',submit:'提交视频','jobs wait':'等待成片',
+    const labels={'agents connect':'保持连接',submit:'提交任务','jobs wait':'等待成片',
       'jobs result':'查收与校验','jobs show':'查询任务','jobs list':'查看任务列表','jobs retrieve':'取回原片',
       'jobs trace':'查询溯源','jobs export':'导出文件',status:'查询状态'};
     const describe=r=>(labels[r.command] || r.command)+(r.jobId?' · #'+r.jobId.slice(1):'');
@@ -6203,12 +6740,25 @@
 
   async function handleAgentCommand(command, p) {
     const requireState=(ok,message)=>{if(!ok) throw new Error(message);};
-    const eligible=duration=>state.accounts.filter(a=>accountBaseEligible(a)&&(!a.modelLimited||duration<=10));
-    const busy=a=>!!workerForAccount(a.id)||state.loginTasks.has(a.id)||!!(state.webview&&state.activeId===a.id);
-    const liveDraft=()=>{
-      const assets=groupedAssets();
-      return {prompt:serializePrompt(capturePromptTokens(),assets),params:readStudioParams(),
-        assets:assets.map(({id,type,name,size})=>({id,type,name,size}))};
+    const requestedKind=p?.kind==='image'||p?.params?.kind==='image'?'image':'video';
+    const eligible=duration=>state.accounts.filter(a=>accountBaseEligible(a,requestedKind)&&(requestedKind==='image'||!a.modelLimited||duration<=10));
+    const busy=a=>!!roomFor(a.id)||!!workerForAccount(a.id)||state.loginTasks.has(a.id)||!!(state.webview&&state.activeId===a.id);
+    const liveDraft=async()=>{
+      if(requestedKind!==workshop){
+        const d=drafts[requestedKind]||blankDraft(requestedKind);
+        const assets=groupedAssets(d.assets),params={...d.params,count:1};
+        if(params.ratio==='reference'){
+          const ref=assets.find(a=>a.id===params.ratioAssetId);
+          requireState(ref,'草稿画幅参考不可用');
+          Object.assign(params,{ratioChoice:'reference',ratio:(await window.workshopMedia.dimensions(ref)).ratio});
+        }
+        return {prompt:serializePrompt(d.promptTokens,assets),params,assets:assets.map(({id,type,name,size,cut})=>({id,type,name,size,cut}))};
+      }
+      const assets=groupedAssets(),params=readStudioParams();
+      const prompt=serializePrompt(capturePromptTokens(),assets);
+      // A CLI draft read must not open a picker or perform any rendering.
+      if(params.ratio==='reference')Object.assign(params,await framing.resolve(false));
+      return {prompt,params,assets:assets.map(({id,type,name,size,cut})=>({id,type,name,size,...(cut?{cut}:{})}))};
     };
     switch(command) {
       case 'history action': return changeHistory(p);
@@ -6216,15 +6766,15 @@
         await assetLibrary.measure(p.items);
         return {ok:true};
       case 'status':
-        return {view:state.view,accounts:state.accounts.length,available:eligible(30).length,
+        return {view:currentView(),kind:requestedKind,autoMode:autoModeEnabled(requestedKind),workshops:{image:queueSnapshot('image'),video:queueSnapshot('video')},accounts:state.accounts.length,available:eligible(30).length,
           availableShort:eligible(4).length,idle:eligible(30).filter(a=>!busy(a)).length,
-          ...queueSnapshot()};
-      case 'queue limit': return queueSnapshot();
+          ...queueSnapshot(requestedKind)};
+      case 'queue limit': return queueSnapshot(requestedKind);
       case 'refresh': {
         const response=await window.museApp.listAccounts();
         requireState(response.ok,'读取账号失败');
         applyList(response);renderAll();scheduleJobs();
-        return {updated:true,...queueSnapshot()};
+        return {updated:true,...queueSnapshot(requestedKind)};
       }
       case 'accounts mark-quota': return setQuotaFlag(p.id,true);
       case 'accounts clear-quota': return setQuotaFlag(p.id,false);
@@ -6232,9 +6782,10 @@
         const list=await window.museApp.listAccounts();
         return {activeId:list.activeId,accounts:list.accounts.map(a=>({
           id:a.id,email:a.email,hasSession:a.hasSession,modelLimited:a.modelLimited,
-          quotaBlockedUntil:a.quotaBlockedUntil,manualQuotaBlocked:!!a.manualQuotaBlocked,quotaBlocked:quotaBlocked(a),
-          busy:busy(a),eligible:accountBaseEligible(a),
-          durationWarning:a.durationWarning || null,lowPriority:!!a.durationWarning,
+          imageQuotaBlockedUntil:a.imageQuotaBlockedUntil,imageEligible:accountBaseEligible(a,'image'),
+          quotaBlockedUntil:a.quotaBlockedUntil,manualQuotaBlocked:!!a.manualQuotaBlocked,quotaBlocked:quotaBlocked(a,'video'),
+          busy:busy(a),inConversation:!!roomFor(a.id),roomSync:rooms?.syncFor(a.id)||null,eligible:accountBaseEligible(a,'video'),
+          manualMark:a.manualMark||null,durationWarning:a.durationWarning || null,lowPriority:!!a.durationWarning||lowerPriority(a),
           jobId:workerForAccount(a.id)?.jobId || null
         }))};
       }
@@ -6247,14 +6798,19 @@
             openMonitor(null,{user:true});
           } else await setView(p.view);
         }
-        return {view:state.view,monitor:state.studio.monitorOpen};
+        return {view:currentView(),monitor:state.studio.monitorOpen};
       case 'draft get': return liveDraft();
       case 'draft set':
       case 'draft clear': {
         const assets=p.assets||[];
         const promptTokens=tokensFromJobPrompt({assets,promptOriginal:p.prompt||''});
-        restoreStudioDraft({assets,promptTokens,params:p.params||readStudioParams()});
-        const result=await window.museApp.saveDraft(studioDraftPayload());
+        if(requestedKind==='image')requireState(allowedImages(assets),imageError);
+        const draft={...blankDraft(requestedKind),assets,promptTokens,...(p.params?{params:p.params}:{})};
+        const result=await window.museApp.saveDraft({...draft,assetIds:assets.map(a=>a.id)});
+        if(result.ok){
+          drafts[requestedKind]=draft;
+          if(requestedKind===workshop){restoreStudioDraft(draft);renderStudioSummary();}
+        }
         requireState(result.ok,'无法保存草稿');
         return liveDraft();
       }
@@ -6263,23 +6819,25 @@
       case 'submit': {
         const {assets,params,prompt,count,requestId,requestHash}=p;
         const pool=eligible(params.duration);
-        const queue=queueSnapshot(), denied=agentLimit(count,queue);
+        const queue=queueSnapshot(requestedKind), denied=agentLimit(count,queue);
         const idle=pool.filter(a=>!busy(a)).length;
+        const reserved=state.accounts.filter(a=>roomFor(a.id)).length;
         const reason=denied?.concurrencyError.reason || (
           state.studio.submitting || state.suppressScheduling ? '工坊正在处理其他操作，未提交，请稍后重试' :
-          pool.length<count ? '当前时长的可用账号不足，请查看 accounts list' :
-          idle<count ? `当前时长仅 ${idle} 个账号空闲，需要 ${count} 个。其余账号正在运行任务、登录或手动浏览。未提交、未排队。` : '');
-        if(command==='preview') return {eligible:pool.length,idle,canQueue:!reason,reason,...queue,
+          pool.length<count ? (reserved?'当前有 '+reserved+' 个账号正用于 Agent 对话，可用账号不足':'该任务的可用账号不足，请查看 accounts list') :
+          idle<count ? `当前仅 ${idle} 个账号空闲，需要 ${count} 个。其余账号正在运行任务、登录或手动浏览。未提交、未排队。` : '');
+        if(command==='preview') return {kind:requestedKind,eligible:pool.length,idle,canQueue:!reason,reason,...queue,
           ...(denied ? {reasonCode:'CONCURRENCY_LIMIT'} : {}),
-          durationConcurrency:Math.min(queue.concurrency,pool.length),
+          ...(requestedKind==='image'?{}:{durationConcurrency:Math.min(queue.concurrency,pool.length)}),
           instruction:buildHighestInstruction(prompt,params,assets,'m-preview')};
         if(denied) return denied;
         requireState(!reason,reason);
         if(command==='preflight') return {canQueue:true};
-        const variants=jobVariants(prompt,params,assets,count);
-        const result=await window.museApp.createJob({variants,requestId,requestHash,params,agent:p.agent,
-          promptOriginal:prompt,promptTokens:tokensFromJobPrompt({assets,promptOriginal:prompt}),
-          assets:assets.map(a=>a.id)});
+        const prepared=await prepareSubmission(assets,prompt,params,tokensFromJobPrompt({assets,promptOriginal:prompt}),count);
+        const late=agentLimit(count,queueSnapshot(requestedKind));
+        if(late)return late;
+        requireState(eligible(params.duration).filter(a=>!busy(a)).length>=count,'空闲账号数发生变化，未提交');
+        const result=await window.museApp.createJob({...prepared,requestId,requestHash,agent:p.agent});
         requireState(result.ok,result.error||'任务未提交');
         for(const job of result.jobs) updateJobFromServer(job);
         renderJobs();renderStudioSummary();scheduleJobs();
@@ -6291,6 +6849,7 @@
       const account=state.accounts.find(a=>a.id===id);
       requireState(account,'账号不存在');
       requireState(!state.loginTasks.has(id),'账号正在登录');
+      requireState(!roomFor(id),'该账号正用于 Agent 对话，请先在创作工坊结束对话');
       if(command==='accounts switch' && workerForAccount(id)) {
         openMonitor(id,{user:true});return {id,monitor:true};
       }
@@ -6321,8 +6880,9 @@
         requireState(findJob(id)?.status==='canceled','任务已结束或正在收尾，未取消');
         break;
       case 'jobs retry': {
-        requireState(['failed','canceled'].includes(job.status)&&jobRequestedCount(job)===1,'只能重试已失败或取消的单视频任务');
-        const denied=agentLimit(1);
+        requireState(job.stage!=='abandoned','已放弃取回，请使用回填新建任务');
+        requireState(['failed','canceled'].includes(job.status)&&jobRequestedCount(job)===1,'只能重试已失败或取消的单项任务');
+        const denied=agentLimit(1,queueSnapshot(kindOf(job)));
         if (denied) return denied;
         requireState(pickAccountForJob(job),'当前没有符合重试条件的空闲账号，未重新提交');
         await retryJob(id);
@@ -6331,10 +6891,10 @@
       }
       case 'jobs retrieve': {
         requireState(job.status==='pending_download','只有待取回任务可重新取回');
-        const denied=agentLimit(1);
+        const denied=agentLimit(1,queueSnapshot(kindOf(job)));
         if (denied) return denied;
         // Acknowledge the durable transition before a CLI waiter reads the job.
-        if (p.automatic) requireState(autoModeEnabled() && !job.turnIsolated && !job.autoRetrieveUsed,'已停止自动查收，可手动重新取回');
+        if (p.automatic) requireState(autoModeEnabled(kindOf(job)) && !job.turnIsolated && !job.autoRetrieveUsed,'已停止自动查收，可手动重新取回');
         requireState((await retrieveJob(job, p.automatic===true))?.ok,'原账号不可用或正忙');
         break;
       }
@@ -6386,14 +6946,40 @@
     applyList(list);
     try {
       const storedJobs = await window.museApp.listJobs();
-      if (storedJobs?.history?.files?.length) state.history=storedJobs.history;
+      if (storedJobs?.history?.files?.length) histories.video=storedJobs.history;
+      if(storedJobs?.imageHistory?.files?.length)histories.image=storedJobs.imageHistory;
       if (storedJobs && storedJobs.ok && Array.isArray(storedJobs.jobs)) state.jobs = storedJobs.jobs;
     } catch {}
     bindEvents();
     initStudioUI();
+    rooms=await window.createMuseRooms({
+      hasAccount:id=>state.accounts.some(a=>a.id===id),
+      info:state.info,toast, native:onAccountClick, nav:renderNavControls, go:()=>setView('agent'), inView:()=>agentMode&&state.view==='studio',
+      free:()=>state.accounts.filter(a=>a.hasSession&&!markPaused(a)&&!workerForAccount(a.id)&&
+        !state.loginTasks.has(a.id)&&!(state.webview&&state.activeId===a.id)),
+      refresh:()=>{
+        // An end receipt can arrive while the room guest is on the account tab.
+        // Re-mount only that detached guest, never an unrelated account or draft.
+        if(state.view==='accounts'&&state.webview?.classList.contains('room-host')&&!state.webview.isConnected){
+          switchAccount(state.activeId,{force:true,silent:true});
+        }else renderAll();
+        scheduleJobs();
+      },
+      options(items){
+        const native=$('roomAccountSelect'),root=native.closest('.ui-select');
+        const previous=native.value;
+        closeUiSelect(root);
+        native.replaceChildren(new Option('自动选择空闲账号',''),...items.map(a=>new Option(a.email,a.id)));
+        if(items.some(a=>a.id===previous))native.value=previous;
+        root._uiSelect.menu.replaceChildren(...Array.from(native.options,o=>makeUiSelectOption(root,o)));
+        syncUiSelect(native);
+      }
+    });
     try {
-      const storedDraft = await window.museApp.loadDraft();
-      if (storedDraft && storedDraft.ok && storedDraft.draft) restoreStudioDraft(storedDraft.draft);
+      const [v,i]=await Promise.all(['video','image'].map(kind=>window.museApp.loadDraft(kind)));
+      drafts.video=v?.draft;drafts.image=i?.draft;
+      if(state.settings.view==='images'&&!state.info.agentLaunch)workshop='image';
+      if(drafts[workshop] || workshop==='image')restoreStudioDraft(drafts[workshop]||blankDraft(workshop));
     } catch {}
     state.studio.draftLoaded = true;
     if (!state.activeId && state.accounts.length) {
@@ -6402,13 +6988,15 @@
     }
     // Historical misdownloads get one read-only recovery pass. Do not open
     // the manual account page alongside the recovery worker on startup.
-    const savedView = state.info.agentLaunch || state.settings.autoMode && state.jobs.some(j => j.autoRetrieve && j.status === 'pending_download')
-      ? 'studio' : state.settings.view;
-    state.view = ['accounts','studio','library'].includes(savedView)
+    const savedView = state.info.agentLaunch || state.jobs.some(j => autoModeEnabled(kindOf(j)) && j.autoRetrieve && j.status === 'pending_download')
+      ? studioView() : state.settings.view;
+    agentMode=savedView==='agent';
+    state.view = savedView==='images'||agentMode?'studio':['accounts','studio','library'].includes(savedView)
       ? savedView
       : (state.accounts.length ? 'studio' : 'accounts');
     renderAll();
     state.initialized = true;
+    rooms.resume();
     state.jobTicker = setInterval(tickJobElapsed, 1000);
     state.accountRefresher = setInterval(() => {
       refreshAccounts().catch(() => {});

@@ -26,30 +26,33 @@ function clean(value, fallback) {
   return /^(?:con|nul|prn|aux|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$) *(?:\.|$)/i.test(safe) ? '_' + safe : safe;
 }
 
-function names(config, job, ext = '.mp4') {
+function names(config, job, ext = job.params?.kind==='image'?'.png':'.mp4') {
   const date = new Date(job.createdAt);
   const fields = {
     组号: pad(job.groupSeq || Number((job.groupId || job.id).slice(1)),4),
     编号: pad(job.seq,4), 序号: pad(job.groupIndex || 1),
     日期: `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}`,
     时间: [date.getHours(),date.getMinutes(),date.getSeconds()].map(n=>pad(n)).join('-'),
-    画幅: job.params.ratio.replace(':','x'), 时长: job.params.duration + '秒',
+    画幅: ({smart:'智能',reference:'指定',auto:'智能'})[job.params.ratio] || job.params.ratio.replace(':','x'), 时长: job.params.kind==='image'?'静态':job.params.duration + '秒',
   };
   const fill = text => text.replace(/\{([^{}]+)\}/g, (_,key)=>fields[key]);
-  const stem = clean(fill(config.name).replace(/\.(mp4|webm|mov)$/i,''), '视频_'+fields.编号);
+  const stem = clean(fill(config.name).replace(/\.(mp4|webm|mov|png)$/i,''), '视频_'+fields.编号);
   const folder = config.mode === 'flat' ? '' : clean(fill(config.folder), '任务'+fields.组号);
   return {folder, stem, ext, relative:path.join(folder,stem+ext)};
 }
 
-function load(dataDir) {
-  const file = path.join(dataDir,'video-save.json');
-  if (!fs.existsSync(file)) return {...defaults};
+function defaultsFor(kind){
+  return kind==='image'?{...defaults,folder:'{日期}_图片组{组号}',name:'图片_{编号}'}:defaults;
+}
+function load(dataDir,kind) {
+  const file = path.join(dataDir,kind==='image'?'image-save.json':'video-save.json');
+  if (!fs.existsSync(file)) return {...defaultsFor(kind)};
   return settings(JSON.parse(fs.readFileSync(file,'utf8')));
 }
 
-function save(dataDir, raw) {
+function save(dataDir, raw, kind) {
   const config = settings(raw);
-  const file = path.join(dataDir,'video-save.json');
+  const file = path.join(dataDir,kind==='image'?'image-save.json':'video-save.json');
   const tmp = file + '.' + crypto.randomUUID() + '.tmp';
   try {
     fs.writeFileSync(tmp, JSON.stringify(config,null,2), {flag:'wx'});
@@ -86,7 +89,7 @@ async function exportVideo(store, job, output, source) {
   if (!job.exportSettings?.directory) return {};
   const config = settings(job.exportSettings);
   const ext = path.extname(output.file).toLowerCase();
-  if (!['.mp4','.webm','.mov'].includes(ext)) throw Error('文件格式不正确');
+  if (!['.mp4','.webm','.mov','.png'].includes(ext)) throw Error('文件格式不正确');
   const {folder,stem} = names(config,job,ext);
   const root = await checkRoot(store.dataDir,config.directory);
   let dir = root;
@@ -127,4 +130,4 @@ async function exportVideo(store, job, output, source) {
   } finally { await fs.promises.unlink(tmp).catch(()=>{}); }
 }
 
-module.exports = { defaults, tags, settings, names, load, save, checkRoot, exportVideo };
+module.exports = { defaultsFor, defaults, tags, settings, names, load, save, checkRoot, exportVideo };
